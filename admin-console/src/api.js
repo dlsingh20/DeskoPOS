@@ -90,6 +90,16 @@ export const platform = {
   resetAdminPassword: (id, loginId, newPassword) => api(`/api/platform/tenants/${id}/reset-admin-password/`, {
     method: 'POST', body: { login_id: loginId, new_password: newPassword },
   }),
+  outlets: (id) => api(`/api/platform/tenants/${id}/outlets/`),
+  // expected: the counts shown in the preview; the server refuses if they changed since
+  clearTestData: (id, outletId, confirmName, expected) => api(`/api/platform/tenants/${id}/outlets/${outletId}/clear-test-data/`, {
+    method: 'POST', body: { confirm_name: confirmName, expected },
+  }),
+  goLive: (id, outletId, confirmName) => api(`/api/platform/tenants/${id}/outlets/${outletId}/go-live/`, {
+    method: 'POST', body: { confirm_name: confirmName },
+  }),
+  downloadTestDataBackup: (id, backup) => downloadFile(`/api/platform/tenants/${id}/test-data-backups/${backup.id}/`,
+    `test-data-${id}-${backup.id}.json`),
   loginIdAvailable: (loginId) => api('/api/platform/login-id-available/', { query: { login_id: loginId } }),
   plans: () => api('/api/platform/plans/'),
   countries: () => api('/api/platform/countries/'),

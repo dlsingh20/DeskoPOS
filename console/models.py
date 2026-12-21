@@ -222,3 +222,23 @@ class OnboardingFile(models.Model):
     class Meta:
         db_table = platform_table('onboarding_files')
         ordering = ['id']
+
+
+class TestDataBackup(models.Model):
+    """
+    The rows removed by Clear test data (console.test_data), as Django's JSON serializer writes them.
+    Kept in the platform schema, out of reach of client requests.
+    """
+    __test__ = False  # not a pytest class
+
+    tenant = models.ForeignKey(Tenant, on_delete=models.PROTECT, related_name='+')
+    outlet_id = models.BigIntegerField()
+    outlet_name = models.TextField()
+    counts = models.JSONField(default=dict)
+    data = models.JSONField(default=list)
+    created_by = models.ForeignKey(PlatformUser, on_delete=models.PROTECT, null=True, related_name='+')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = platform_table('test_data_backups')
+        ordering = ['-id']
