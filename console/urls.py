@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import onboarding, views
+from . import onboarding, test_data, views
 
 urlpatterns = [
     path('auth/login/', views.platform_login),
@@ -11,6 +11,10 @@ urlpatterns = [
     path('tenants/<int:pk>/suspend/', views.TenantStatusAction.as_view(target='suspended')),
     path('tenants/<int:pk>/close/', views.TenantStatusAction.as_view(target='closed')),
     path('tenants/<int:pk>/reset-admin-password/', views.ResetAdminPassword.as_view()),
+    path('tenants/<int:pk>/outlets/', test_data.OutletList.as_view()),
+    path('tenants/<int:pk>/outlets/<int:outlet_id>/clear-test-data/', test_data.ClearTestData.as_view()),
+    path('tenants/<int:pk>/outlets/<int:outlet_id>/go-live/', test_data.GoLive.as_view()),
+    path('tenants/<int:pk>/test-data-backups/<int:backup_id>/', test_data.BackupDownload.as_view()),
     path('login-id-available/', views.LoginIdAvailable.as_view()),
     path('plans/', views.PlanList.as_view()),
     path('countries/', views.CountryList.as_view()),

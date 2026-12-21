@@ -9,6 +9,7 @@ import { Link as RouterLink, useParams } from 'react-router-dom';
 import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { canManage, platform } from '../api';
 import { useAuth } from '../auth';
+import RestaurantsCard from '../components/RestaurantsCard';
 import StatusBadge, { STATUS } from '../components/StatusBadge';
 import { EMAIL_RE, formatDate, generatePassword } from '../format';
 
@@ -304,6 +305,8 @@ export default function ClientDetailPage() {
               </Tbody>
             </Table>
           </Box>
+
+          <RestaurantsCard tenant={tenant} manage={manage && tenant.status !== 'closed'} />
         </Stack>
 
         <Box bg="white" borderWidth="1px" borderRadius="lg" p={5} alignSelf="start">

@@ -13,6 +13,8 @@ const ACTION_LABELS = {
   'tenant.suspended': 'Deactivated',
   'tenant.closed': 'Closed',
   'admin.reset_password': 'Reset admin password',
+  'outlet.clear_test_data': 'Cleared test data',
+  'outlet.go_live': 'Marked restaurant live',
   'platform.login': 'Signed in',
 };
 
@@ -20,6 +22,7 @@ const describe = (entry) => {
   const d = entry.details || {};
   if (d.reason) return d.reason;
   if (d.login_id) return d.login_id;
+  if (d.outlet) return d.counts ? `${d.outlet}: ${d.counts.orders} orders, ${d.counts.payments} payments` : d.outlet;
   if (d.after) return Object.keys(d.after).join(', ');
   return '';
 };
