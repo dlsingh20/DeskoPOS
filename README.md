@@ -72,6 +72,12 @@ The questions are defined once in `console/irf_schema.py`; the page (`console/ir
 
 **Create restaurant** (on a submitted form) or **Import JSON** (on the Onboarding list, for an export you may have edited) creates the client from the answers (`console/irf_import.py`). A preview shows what will be made and anything that blocks it (a login ID another client uses, a table listed twice) before anything is written. The import creates the client as Pending with the usual defaults, then sets billing rules, outlets, cash counters, tables, bill print settings, taxes, payment methods, the Administrator and staff (temporary passwords, shown once; login IDs are made up for staff without one), and the menu from an .xlsx or .csv sheet (`console/menu_sheet.py` finds the Name / Category / Price columns, category heading rows and sheet names). Only the taxes on the form are created, never the country defaults, plus the service charge from the billing rules as a tax (dine-in only when the form says so). Taxes for every item go on every menu category; taxes for some items (VAT on liquor) are left for you to assign. Timed menus, the bill header text and delivery platforms are kept in the client's settings for reference and set up by hand.
 
+### Clearing test orders before go-live
+
+Test and demo orders placed while setting a client up are cleared from the client's page in the console: **Restaurants > Clear test data**. It shows what will go (orders, payments, shifts…), asks for the restaurant name, and removes one restaurant's orders, KOTs, payments, tips, refunds, Credit Pay bills, cash counter shifts and its order, KOT and invoice numbering, so real trading starts at 001. The menu, taxes, tables, staff, counters, print settings and audit log stay. It is all or nothing, and the removed rows are saved first as a JSON backup (Django's serializer format) in `platform.test_data_backups`; owners and admins can download it.
+
+**Mark as live** on the first real trading day. From then on the bills are tax records and the service refuses to clear them; there is no undo in the console. Restaurants that existed before this feature start as not live, so mark the ones already trading straight after deploying. The code is `console/test_data.py`; a new table that points at orders or shifts must be added to its `CLEARED` list (a test checks).
+
 ## Layout
 
 | Folder | What |

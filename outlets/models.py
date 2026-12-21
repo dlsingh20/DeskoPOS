@@ -49,6 +49,8 @@ class Outlet(TenantModel, TimestampedModel):
     settings = models.JSONField(default=dict, blank=True)
     is_active = models.BooleanField(default=True)
     sort_order = models.IntegerField(default=0)
+    # Set by the Super Admin; until then test orders can be cleared (console.test_data)
+    went_live_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = app_table('outlets')
