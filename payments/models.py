@@ -182,9 +182,11 @@ class OutstandingAccount(TenantModel, TimestampedModel):
     def outstanding_amount(self):
         return max(self.original_amount - self.paid_amount, 0)
 
+    RESOLVED = ('resolved', 'written_off', 'transferred_ar')
+
     @property
     def is_resolved(self):
-        return self.status in ('resolved', 'written_off', 'transferred_ar')
+        return self.status in self.RESOLVED
 
 
 class OutstandingNote(TenantModel):

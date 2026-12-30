@@ -187,7 +187,7 @@ Keep the current paths (`/api/auth/…`, `/api/pos/api/…`) and field names whe
 | Floor | `/tables/` CRUD, `/tables/by_restaurant/`, `/tables/{id}/update_status/`, `/tables/{id}/generate_qr_code/`, `/floor-areas/`, `/prep-stations/`, `/cash-counters/` |
 | Catalogue | `/menu-categories/`, `/menu-items/` (products), `/menu-items/{id}/image/`, `/menu-items/{id}/history/`, `/variants/`, `/modifier-groups/`, `/combos/`, `/menus/`, `/menu-items/import/` (CSV) |
 | Tax | `/taxes/`, category and product `tax_ids`, `/taxes/preview/` |
-| Orders | `/orders/` (list with filters, create), `/orders/{id}/` (get, patch), `/update_status/`, `/cancel/`, `/apply_discount/`, `DELETE /discount/`, `/send_kot/`, `/move_items/`, `/orders/merge/`, `/orders/kitchen_stats/`; `/order-items/` add, patch, `/void/` |
+| Orders | `/orders/` (list with filters, create), `/orders/{id}/` (get, patch), `/update_status/`, `/cancel/`, `/apply_discount/`, `DELETE /discount/`, `DELETE` or `POST /service_charge/` (take it off this bill, put it back), `PATCH /charges/` (`packing_charge`, `delivery_charge`), `/send_kot/`, `/reject_qr/` (`item_ids`, `reason`), `/move_items/`, `/orders/merge/`, `/orders/kitchen_stats/`; `/order-items/` add, patch, `/void/` |
 | Payments | `POST /orders/{id}/settle/`, `POST /orders/{id}/refund/`, `/order-payments/` (read), `/outstanding-orders/` + `/add_note/` + `/resolve/` |
 | Cash | `/shifts/open/`, `/shifts/current/`, `/shifts/{id}/close/`, `/shifts/{id}/movements/`, `/shifts/{id}/report/` (X/Z) |
 | History & reports | `/orders/history/`, `/orders/history/summary/`, `/reports/{key}/` (sales, items, tax summary, payments, discounts, voids & cancellations, waiter tips, hourly), Excel export as a background job |
@@ -197,6 +197,16 @@ Keep the current paths (`/api/auth/…`, `/api/pos/api/…`) and field names whe
 | Integrations | `/integrations/`, aggregator webhooks `/api/hooks/{provider}/`, `/third-party/orders/{id}/accept/` |
 | Realtime | `wss://…/ws/outlets/{id}/` events: `order.updated`, `table.status`, `kot.created`, `qr.order` |
 | Platform | `/api/platform/auth/…`, `/api/platform/tenants/` (list, create), `/tenants/{id}/` (get, patch), `/tenants/{id}/activate/`, `/suspend/`, `/close/`, `/reset-admin-password/`, `/support-session/`, `/api/platform/plans/`, `/api/platform/audit/` |
+
+**Bills, charges and kitchen rounds (30 Dec 2026)**
+
+- `tax_breakdown` on an order lists every tax with its `rate`, the `taxable` value it was charged on and its `amount`. Liquor VAT is therefore its own line on bills and in the tax reports.
+- Bill numbers in India fit the 16 characters GST allows (`MAIN/2627/000124`, credit notes `CNMAIN/2627/0004`). Restaurants of one client never share a number: a second one with the same prefix becomes `SG2/…`.
+- Client settings: `service_charge_taxed`, `packing_charge` (takeaway and delivery), `delivery_charge` (delivery). New Indian clients start with an untaxed service charge; clients from before keep taxing it until they change the setting.
+- Order types include `delivery`, which needs `customer_phone` and `delivery_address`.
+- Each order item has `voids` (quantity, amount, reason, who, approved by, when), `kot_number` and `kot_sent_at`. Sending a new KOT on a `pending` or `served` order moves it to `confirmed`; dishes already served stay served.
+- `reject_qr` takes off QR items that are not on a KOT yet, without an approval, and cancels an order that is left empty.
+- `outstanding-orders/?resolved=false` lists the unpaid bills only.
 
 **Order calculation** (server-side, one function used by orders, settle, refunds and previews):
 

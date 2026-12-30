@@ -10,6 +10,10 @@ class TenantSettings(TenantModel):
     # Added on top of the bill, before tax (orders.pricing); 0 = none
     service_charge_rate = models.DecimalField(default=0, **RATE)
     service_charge_dine_in_only = models.BooleanField(default=False)
+    service_charge_taxed = models.BooleanField(default=True, db_default=True)
+    # Added to every takeaway and delivery order / every delivery order; 0 = none
+    packing_charge = models.DecimalField(default=0, db_default=0, **MONEY)
+    delivery_charge = models.DecimalField(default=0, db_default=0, **MONEY)
     rounding_mode = models.CharField(max_length=8, default='nearest',
                                      choices=[(m, m) for m in ('none', 'nearest', 'up', 'down')])
     rounding_step = models.DecimalField(default=1, **MONEY)

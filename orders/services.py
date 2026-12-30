@@ -80,17 +80,18 @@ def recalculate(order, tenant):
     results, totals = pricing.calculate(
         lines, decimals=decimals, prices_include_tax=settings_row.prices_include_tax, discount_amount=discount,
         rounding_mode=settings_row.rounding_mode, rounding_step=settings_row.rounding_step,
-        service_charge_rate=order.service_charge_rate)
+        service_charge_rate=order.charged_service_rate, service_charge_taxed=order.service_charge_taxed,
+        charges=order.packing_charge + order.delivery_charge)
 
     for item, result in zip(items, results):
         item.total_price = result['gross']
         item.discount_amount = result['discount']
         item.tax_amount = result['tax_amount']
         item.save(update_fields=['total_price', 'discount_amount', 'tax_amount', 'updated_at'])
-        for tax, amount in zip(item.taxes.all(), result['tax_amounts']):
-            if tax.tax_amount != amount:
-                tax.tax_amount = amount
-                tax.save(update_fields=['tax_amount'])
+        for tax, amount, taxable in zip(item.taxes.all(), result['tax_amounts'], result['taxable_amounts']):
+            if tax.tax_amount != amount or tax.taxable_amount != taxable:
+                tax.tax_amount, tax.taxable_amount = amount, taxable
+                tax.save(update_fields=['tax_amount', 'taxable_amount'])
 
     for field, value in totals.items():
         setattr(order, field, value)

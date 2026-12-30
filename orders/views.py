@@ -57,6 +57,12 @@ def item_table(item, order_table):
     return item.table if item.table_id else order_table
 
 
+def void_payload(void, decimals):
+    return {'id': void.id, 'quantity': void.quantity, 'amount': money_str(void.amount, decimals), 'reason': void.reason,
+            'voided_by': person(void.voided_by), 'approved_by': person(void.approved_by),
+            'voided_at': when(void.voided_at)}
+
+
 def item_payload(item, decimals, order_table=None):
     m = lambda v: money_str(v, decimals)  # noqa: E731
     table = item_table(item, order_table)
@@ -70,6 +76,7 @@ def item_payload(item, decimals, order_table=None):
         'category_name': item.category_name,
         'quantity': item.quantity,
         'voided_quantity': item.voided_quantity,
+        'voids': [void_payload(v, decimals) for v in item.voids.all()],
         'unit_price': m(item.unit_price),
         'menu_item_price': m(item.unit_price),
         'total_price': m(item.total_price),
@@ -88,15 +95,36 @@ def item_payload(item, decimals, order_table=None):
     }
 
 
+def taxable_value(item, tax, order):
+    """
+    What a percentage tax was charged on. Bills closed before this was kept on the line: worked out
+    from the line, with prices taken as excluding or including tax, whichever gives the tax charged.
+    """
+    if tax.type != 'percentage':
+        return None
+    if tax.taxable_amount is not None:
+        return tax.taxable_amount
+    if not tax.rate or not item.quantity:
+        return pricing.ZERO
+    price = item.total_price - item.discount_amount
+    inside = sum((t.rate for t in item.taxes.all() if t.type == 'percentage'), pricing.ZERO)
+    with_service = 1 + order.service_charge_rate / 100
+    return min((price * with_service, price * 100 / (100 + inside) * with_service),
+               key=lambda value: abs(value * tax.rate / 100 - tax.tax_amount))
+
+
 def tax_breakdown(order, decimals):
-    """Each tax charged on the order, added up across its lines."""
+    """Each tax charged on the order and what it was charged on, added up across its lines."""
     totals = {}
     for item in order.items.all():
         for t in item.taxes.all():
-            key = (t.tax_id, t.name, t.type, t.rate)
-            totals[key] = totals.get(key, pricing.ZERO) + t.tax_amount
+            amount, taxable = totals.get((t.tax_id, t.name, t.type, t.rate), (pricing.ZERO, None))
+            value = taxable_value(item, t, order)
+            totals[(t.tax_id, t.name, t.type, t.rate)] = (
+                amount + t.tax_amount, taxable if value is None else (taxable or pricing.ZERO) + value)
     return [{'id': k[0], 'name': k[1], 'type': k[2], 'rate': f'{k[3]:.3f}' if k[3] is not None else None,
-             'amount': money_str(v, decimals)} for k, v in totals.items() if v]
+             'amount': money_str(amount, decimals), 'taxable': money_str(taxable, decimals)}
+            for k, (amount, taxable) in totals.items() if amount]
 
 
 def order_payload(order, request):
@@ -126,6 +154,7 @@ def order_payload(order, request):
         'customer_phone': order.customer_phone,
         'customer_email': order.customer_email,
         'room_number': order.room_number,
+        'delivery_address': order.delivery_address,
         'notes': order.notes,
         'server': order.server_id,
         'server_name': order.server.full_name if order.server else None,
@@ -145,6 +174,11 @@ def order_payload(order, request):
         'tax_breakdown': tax_breakdown(order, decimals),
         'service_charge': m(order.service_charge),
         'service_charge_rate': f'{order.service_charge_rate:.2f}',
+        'service_charge_removed': bool(order.service_charge_removed_by_id),
+        'service_charge_removed_by': person(order.service_charge_removed_by),
+        # Charged once there is something to pack or deliver (pricing.calculate)
+        'packing_charge': m(order.packing_charge if any(i.quantity for i in items) else 0),
+        'delivery_charge': m(order.delivery_charge if any(i.quantity for i in items) else 0),
         'round_off': m(order.round_off),
         'total_amount': m(order.total_amount),
         'amount_paid': m(order.amount_paid),
@@ -175,8 +209,10 @@ def _orders(request):
         qs = qs.filter(Q(status__in=OPEN_STATUSES) | Q(closed_at__gte=start) | Q(cancelled_at__gte=start))
     return (qs
             .select_related('outlet', 'table', 'server', 'created_by', 'closed_by', 'cancelled_by',
-                            'cancel_approved_by', 'discounted_by', 'discount_approved_by')
-            .prefetch_related('items__taxes', 'items__kot', 'items__table', 'linked_tables__table', 'payments__payment_method', 'payments__received_by', 'tips',
+                            'cancel_approved_by', 'discounted_by', 'discount_approved_by', 'service_charge_removed_by')
+            .prefetch_related('items__taxes', 'items__kot', 'items__table', 'items__voids__voided_by',
+                              'items__voids__approved_by', 'linked_tables__table', 'payments__payment_method',
+                              'payments__received_by', 'tips',
                               'refunds__lines', 'refunds__refunded_by', 'refunds__approved_by'))
 
 
@@ -212,6 +248,7 @@ class GuestFields(serializers.Serializer):
     room_number = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=20)
     notes = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=2000)
     guest_count = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=999)
+    delivery_address = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=500)
 
     def validate_customer_phone(self, value):
         value = (value or '').strip()
@@ -227,12 +264,21 @@ class NewOrderSerializer(GuestFields):
     client_ref = serializers.UUIDField(required=False, allow_null=True)
     items = NewItemSerializer(many=True, required=False)
 
+    def validate(self, data):
+        if data['type'] == 'delivery':
+            missing = {field: [message] for field, message in (
+                ('customer_phone', "Enter the guest's phone number."), ('delivery_address', 'Enter the delivery address.'))
+                if not (data.get(field) or '').strip()}
+            if missing:
+                raise serializers.ValidationError(missing)
+        return data
+
 
 class OrderChangeSerializer(GuestFields):
     table = serializers.IntegerField(required=False, allow_null=True)
 
 
-GUEST_TEXT_FIELDS = ('customer_name', 'customer_phone', 'customer_email', 'room_number', 'notes')
+GUEST_TEXT_FIELDS = ('customer_name', 'customer_phone', 'customer_email', 'room_number', 'delivery_address', 'notes')
 
 
 def _product_for(outlet, product_id):
@@ -328,9 +374,9 @@ class OrderList(generics.GenericAPIView):
         day = business_date(outlet, request.tenant)
         order = Order.objects.create(
             outlet=outlet, table=table, type=data['type'], business_date=day,
-            service_charge_rate=pricing.service_charge_rate(TenantSettings.objects.get(), data['type']),
             order_number=new_order_number(outlet, day), guest_count=data.get('guest_count'),
             client_ref=data.get('client_ref'), created_by=request.user,
+            **pricing.order_charges(TenantSettings.objects.get(), data['type']),
             **{f: (data.get(f) or '').strip() for f in GUEST_TEXT_FIELDS})
         for product, line in lines:
             add_line(order, product, line['quantity'], line.get('special_instructions'), request.user)
@@ -397,7 +443,9 @@ def update_status(request, pk):
         order.closed_at = timezone.now()
         order.closed_by = request.user
     if new_status in ITEM_STATUS_FOR_ORDER:
-        order.items.filter(quantity__gt=0).exclude(status='cancelled').update(status=ITEM_STATUS_FOR_ORDER[new_status])
+        # Dishes already served stay served while the kitchen works on the next round
+        done = ['cancelled'] if new_status == 'served' else ['cancelled', 'served']
+        order.items.filter(quantity__gt=0).exclude(status__in=done).update(status=ITEM_STATUS_FOR_ORDER[new_status])
     order.version += 1
     order.save()
     sync_order_tables(order)
@@ -429,6 +477,50 @@ def _cancel(request, pk):
 @api_view(['POST'])
 def cancel(request, pk):
     return _cancel(request, pk)
+
+
+@api_view(['POST'])
+def reject_qr(request, pk):
+    """
+    Turn down what a guest ordered from the table's QR code, before it goes to the kitchen. Nothing was
+    cooked and no staff member entered it, so it is not a void: no approval is needed. Only the QR lines
+    still waiting are taken off (item_ids narrows them down); an order left with nothing is cancelled.
+    """
+    order = _locked_order(request, pk)
+    waiting = order.items.filter(source='qr', kot__isnull=True, quantity__gt=0).exclude(status='cancelled')
+    wanted = request.data.get('item_ids')
+    if wanted is not None:
+        if not isinstance(wanted, list) or not all(isinstance(i, int) for i in wanted):
+            raise ApiError('item_ids is a list of order item ids.', code='invalid', fields={'item_ids': ['Not valid.']})
+        waiting = waiting.filter(id__in=wanted)
+    lines = list(waiting)
+    if not lines:
+        raise Conflict('These items are already in the kitchen, or were taken off.', code='nothing_to_reject')
+    reason = str(request.data.get('reason') or '').strip()[:200] or 'QR order rejected'
+    items = [{'name': i.menu_item_name, 'quantity': i.quantity} for i in lines]
+    left = order.items.filter(quantity__gt=0).exclude(id__in=[i.id for i in lines])
+    if not left.exists() and order.amount_paid > 0:
+        raise Conflict('The guest already paid part of this order, so it can\'t be turned down.', code='has_payments')
+    if not left.exists():
+        order.status = 'cancelled'
+        order.cancelled_at = timezone.now()
+        order.cancelled_by = request.user
+        order.cancel_reason = reason
+        order.version += 1
+        order.save()
+        order.items.update(status='cancelled')
+        sync_order_tables(order)
+    else:
+        rejected = OrderItem.objects.filter(id__in=[i.id for i in lines])
+        rejected.filter(voided_quantity__gt=0).update(quantity=0, status='cancelled')  # keeps the record of the void
+        rejected.filter(voided_quantity=0).delete()
+        recalculate(order, request.tenant)
+        if order.total_amount < order.amount_paid:
+            raise Conflict('The rest of the bill would be less than the guest already paid.', code='below_paid')
+    record(order, 'qr_rejected', request.user, items=items, reason=reason)
+    audit.record(request, 'order.reject_qr', 'order', order.id,
+                 after={'order_number': order.order_number, 'items': items, 'reason': reason})
+    return Response(_fresh(request, order.id))
 
 
 def _new_kots(order, user):
@@ -481,7 +573,8 @@ def send_kot(request, pk):
         created = _new_kots(order, request.user)
         if not created:
             raise Conflict('There are no new items to send to the kitchen.', code='nothing_to_send')
-        if order.status == 'pending':
+        # A new round on a table that was already served is work for the kitchen again
+        if order.status in ('pending', 'served'):
             order.status = 'confirmed'
             order.version += 1
             order.save(update_fields=['status', 'version', 'updated_at'])
@@ -552,6 +645,24 @@ def _check_can_combine(order, action):
         raise Conflict(f'Remove the discount on order {order.order_number} first.', code='has_discount')
 
 
+def _service_charge_of(order):
+    """The service charge as it stands on an order, for a new order that takes some of its lines."""
+    return {'service_charge_rate': order.service_charge_rate, 'service_charge_taxed': order.service_charge_taxed,
+            'service_charge_removed_by': order.service_charge_removed_by}
+
+
+def _move_charges(source, target):
+    """
+    An order emptied into another takes its packing charge along, and a service charge its guest
+    refused stays off the shared bill (staff can add it back).
+    """
+    if source.packing_charge:
+        target.packing_charge += source.packing_charge
+        source.packing_charge = pricing.ZERO
+    if source.service_charge_rate and source.service_charge_removed_by_id and not target.service_charge_removed_by_id:
+        target.service_charge_removed_by = source.service_charge_removed_by
+
+
 @api_view(['POST'])
 def merge_tables(request):
     """
@@ -596,6 +707,7 @@ def merge_tables(request):
             bill.status = 'confirmed'  # some lines are already in the kitchen
         if order.guest_count:
             bill.guest_count = (bill.guest_count or 0) + order.guest_count
+        _move_charges(order, bill)
         order.status = 'merged'
         order.merged_into = bill
         order.closed_at = now
@@ -642,7 +754,7 @@ def unmerge_table(request, pk):
         day = business_date(order.outlet, request.tenant)
         new = Order.objects.create(
             outlet=order.outlet, table=table, type=order.type, business_date=day, order_number=new_order_number(order.outlet, day),
-            service_charge_rate=order.service_charge_rate,
+            **_service_charge_of(order),
             status=order.status if sent and order.status != 'pending' else ('confirmed' if sent else 'pending'),
             server=order.server, created_by=request.user)
         Kot.objects.filter(order=order, table=table).update(order=new, table=None)
@@ -669,14 +781,14 @@ class MoveItemsSerializer(serializers.Serializer):
     items = MoveLineSerializer(many=True, min_length=1, max_length=200)
 
 
-def _copy_line(item, order, table, quantity):
-    """A copy of the line (same snapshots, kitchen status and KOT) for `quantity` of it on another order."""
+def _copy_line(item, order, table, quantity, **changes):
+    """A copy of the line (same snapshots, kitchen status and KOT) for `quantity` of it, with `changes`."""
     taxes = list(item.taxes.all())
-    copy = OrderItem.objects.create(
-        order=order, table=table, product_id=item.product_id, menu_item_name=item.menu_item_name,
-        category_name=item.category_name, unit_price=item.unit_price, quantity=quantity,
-        special_instructions=item.special_instructions, status=item.status, discountable=item.discountable,
-        kot_id=item.kot_id, created_by=item.created_by)
+    copy = OrderItem.objects.create(**{
+        'order': order, 'table': table, 'product_id': item.product_id, 'menu_item_name': item.menu_item_name,
+        'category_name': item.category_name, 'unit_price': item.unit_price, 'quantity': quantity,
+        'special_instructions': item.special_instructions, 'status': item.status, 'discountable': item.discountable,
+        'kot_id': item.kot_id, 'created_by': item.created_by, **changes})
     OrderItemTax.objects.bulk_create([
         OrderItemTax(item=copy, tax_id=t.tax_id, name=t.name, type=t.type, rate=t.rate, amount=t.amount,
                      fixed_basis=t.fixed_basis, tenant_id=copy.tenant_id) for t in taxes])
@@ -723,7 +835,7 @@ def move_items(request, pk):
         day = business_date(source.outlet, request.tenant)
         target = Order.objects.create(
             outlet=source.outlet, table=table, type=source.type, business_date=day,
-            order_number=new_order_number(source.outlet, day), service_charge_rate=source.service_charge_rate,
+            order_number=new_order_number(source.outlet, day), **_service_charge_of(source),
             status='confirmed' if sent else 'pending', server=source.server, created_by=request.user)
         line_table = None
     else:
@@ -746,8 +858,10 @@ def move_items(request, pk):
             _copy_line(item, target, line_table, quantity)
         moved.append({'name': item.menu_item_name, 'quantity': quantity})
 
-    recalculate(target, request.tenant)
     closed = not source.items.filter(quantity__gt=0).exists()
+    if closed:
+        _move_charges(source, target)
+    recalculate(target, request.tenant)
     if closed:
         source.status = 'merged'
         source.merged_into = target
@@ -784,7 +898,8 @@ def _locked_item(request, pk):
 
 
 def _item_out(item_id, decimals):
-    item = OrderItem.objects.select_related('kot', 'table', 'order__table').prefetch_related('taxes').get(id=item_id)
+    item = (OrderItem.objects.select_related('kot', 'table', 'order__table')
+            .prefetch_related('taxes', 'voids__voided_by', 'voids__approved_by').get(id=item_id))
     return item_payload(item, decimals, item.order.table)
 
 
@@ -834,7 +949,10 @@ def item_detail(request, pk):
         if quantity < item.quantity and _sent_to_kitchen(order):
             raise _void_needed()
         record(order, 'item_quantity', request.user, name=item.menu_item_name, before=item.quantity, after=quantity)
-        item.quantity = quantity
+        if quantity > item.quantity and item.kot_id:
+            _add_to_next_kot(item, order, quantity - item.quantity, request.user)
+        else:
+            item.quantity = quantity
         changed.append('quantity')
     if 'status' in request.data:
         if request.data['status'] not in OrderItem.STATUSES or request.data['status'] == 'cancelled':
@@ -851,6 +969,21 @@ def item_detail(request, pk):
         if 'quantity' in changed:
             recalculate(order, request.tenant)
     return Response(_item_out(item.id, decimals))
+
+
+def _add_to_next_kot(item, order, quantity, user):
+    """
+    More of a dish the kitchen already has. The ticket it got says the old quantity, so the rest
+    waits on a line of its own for the next KOT.
+    """
+    line = (order.items.filter(kot__isnull=True, quantity__gt=0, status='pending', source='pos', product_id=item.product_id,
+                               unit_price=item.unit_price, table_id=item.table_id,
+                               special_instructions=item.special_instructions).order_by('id').first())
+    if line:
+        line.quantity += quantity
+        line.save(update_fields=['quantity', 'updated_at'])
+    else:
+        _copy_line(item, order, item.table, quantity, kot_id=None, status='pending', created_by=user)
 
 
 @api_view(['POST'])
@@ -882,10 +1015,9 @@ def void_item(request, pk):
                         'reason': reason})
     decimals = decimals_of(request)
     return Response({
-        'item': {'id': item.id, 'quantity': item.quantity, 'voided_quantity': item.voided_quantity, 'status': item.status},
-        'void': {'id': void.id, 'quantity': quantity, 'amount': money_str(void.amount, decimals), 'reason': reason,
-                 'voided_by': person(request.user), 'approved_by': person(void.approved_by),
-                 'voided_at': when(void.voided_at)},
+        'item': {'id': item.id, 'quantity': item.quantity, 'voided_quantity': item.voided_quantity, 'status': item.status,
+                 'kot_number': item.kot.number if item.kot else None},
+        'void': void_payload(void, decimals),
         'order': {'id': order.id, 'subtotal': money_str(order.subtotal, decimals),
                   'tax_amount': money_str(order.tax_amount, decimals),
                   'total_amount': money_str(order.total_amount, decimals)},

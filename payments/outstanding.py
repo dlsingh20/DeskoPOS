@@ -96,6 +96,9 @@ class AccountList(generics.GenericAPIView):
         qs = _accounts(request)
         if params.get('status'):
             qs = qs.filter(status=params['status'])
+        if params.get('resolved') in ('true', 'false'):  # false: every bill still to be paid
+            done = Q(status__in=OutstandingAccount.RESOLVED)
+            qs = qs.filter(done if params['resolved'] == 'true' else ~done)
         if params.get('restaurant_id'):
             qs = qs.filter(order__outlet_id=params['restaurant_id'])
         if params.get('search'):

@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.db import IntegrityError, transaction
@@ -7,10 +8,11 @@ from rest_framework.response import Response
 
 from core.exceptions import ApiError, Conflict
 from core.money import money_str
+from orders.models import NumberSequence, Order
 from orders.services import next_number
-from outlets.models import TenantSettings
+from outlets.models import Outlet, TenantSettings
 
-from .models import IdempotencyRecord, PaymentMethod, Shift
+from .models import IdempotencyRecord, PaymentMethod, Refund, Shift
 
 ZERO = Decimal(0)
 
@@ -159,14 +161,88 @@ def fiscal_year(day, start_month):
     return f'{first % 100:02d}-{(first + 1) % 100:02d}' if start_month != 1 else f'{first}'
 
 
-def document_number(outlet, kind, day):
-    """INV and credit-note numbers: gapless per restaurant and fiscal year, in the client's format."""
+DEFAULT_FORMAT = '{outlet}/{fy}/{seq:06}'
+MAX_NUMBER = {'IN': 16}  # country -> longest bill number its tax rules allow (India: CGST rule 46)
+
+
+def outlet_prefixes(prefix, outlet_ids, longest=None):
+    """
+    The client's own prefix (SG) for each restaurant, so no two print the same number: the first
+    keeps it, the others get a number after it (SG2, SG3…). Restaurants are never deleted, so
+    going through them oldest first always gives the same answer.
+    """
+    used, prefixes = set(), {}
+    for n, outlet_id in enumerate(sorted(outlet_ids), start=1):
+        while True:
+            suffix = '' if n == 1 else str(n)
+            candidate = (prefix[:longest - len(suffix)] if longest else prefix) + suffix
+            if candidate not in used:
+                break
+            n += 1
+        used.add(candidate)
+        prefixes[outlet_id] = candidate
+    return prefixes
+
+
+def format_number(kind, fmt, outlet, outlet_ids, fy, seq, longest=None):
+    """
+    One bill or credit note number in the client's format: SG/26-27/000123, CN/SG/26-27/000004.
+    Where a country limits the length and that is too long, a shorter form is used:
+    MAIN/2627/000123, CNMAIN/2627/0004.
+    """
+    if '{outlet}' in fmt:
+        number, short = fmt.format(outlet=outlet.code, fy=fy, seq=seq), outlet.code
+    else:
+        own, _, rest = fmt.partition('/')  # the prefix typed in the client's form
+        number = f'{outlet_prefixes(own, outlet_ids)[outlet.id]}/{rest.format(fy=fy, seq=seq)}'
+        short = outlet_prefixes(own, outlet_ids, longest=4)[outlet.id]
+    if kind != 'invoice':
+        number = f'CN/{number}'
+    if not longest or len(number) <= longest:
+        return number
+    head = f"{'' if kind == 'invoice' else 'CN'}{short}/{fy.replace('-', '')}/"
+    number = f'{head}{seq:0{min(6, max(longest - len(head), 1))}}'
+    # Past CNMAIN/2627/9999 the last slash makes room for one more digit
+    return number if len(number) <= longest else f'{head[:-1]}{seq}'
+
+
+def _numbers_elsewhere(kind, outlet, day):
+    """
+    The numbers the client's other restaurants gave out in the last year. Restaurants sharing a typed
+    prefix used to print the same ones, so the restaurant that keeps the prefix has to go past them.
+    """
+    since = day - timedelta(days=366)
+    if kind == 'invoice':
+        return (Order.objects.filter(business_date__gte=since).exclude(outlet=outlet).exclude(invoice_number='')
+                .values_list('invoice_number', flat=True))
+    return (Refund.objects.filter(order__business_date__gte=since)
+            .exclude(order__outlet=outlet).values_list('credit_note_number', flat=True))
+
+
+def document_number(outlet, kind, day, tenant):
+    """
+    Bill and credit note numbers: gapless per restaurant and fiscal year, never the same at two
+    restaurants of a client, and within the length the country allows.
+    """
     settings_row = TenantSettings.objects.get()
+    fmt = settings_row.invoice_format or DEFAULT_FORMAT
     fy = fiscal_year(day, settings_row.fiscal_year_start or 4)
-    seq = next_number(outlet, 'invoice' if kind == 'invoice' else 'cn', fy)
-    fmt = settings_row.invoice_format or '{outlet}/{fy}/{seq:06}'
-    number = fmt.format(outlet=outlet.code, fy=fy, seq=seq)
-    return number if kind == 'invoice' else f'CN/{number}'
+    outlet_ids = list(Outlet.objects.values_list('id', flat=True))
+    sequence = 'invoice' if kind == 'invoice' else 'cn'
+    longest = MAX_NUMBER.get(tenant.get('country_code'))
+    seq = next_number(outlet, sequence, fy)  # locks the counter until the bill is saved
+    number = format_number(kind, fmt, outlet, outlet_ids, fy, seq, longest)
+    if '{outlet}' not in fmt and len(outlet_ids) > 1:
+        elsewhere = _numbers_elsewhere(kind, outlet, day)
+        field = 'invoice_number' if kind == 'invoice' else 'credit_note_number'
+        if elsewhere.filter(**{field: number}).exists():
+            # Go past all of them in one step: the other restaurant may be thousands of bills ahead
+            taken = set(elsewhere)
+            while number in taken:
+                seq += 1
+                number = format_number(kind, fmt, outlet, outlet_ids, fy, seq, longest)
+            NumberSequence.objects.filter(outlet=outlet, kind=sequence, period=fy).update(last_value=seq)
+    return number
 
 
 # ---- Idempotency --------------------------------------------------------------
