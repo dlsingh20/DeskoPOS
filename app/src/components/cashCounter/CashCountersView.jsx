@@ -48,6 +48,8 @@ import { useAccess } from '../../context/AccessContext';
 import { useCashCounter } from '../../context/CashCounterContext';
 import { usePOS } from '../../context/POSContext';
 import CloseCounterDialog from './CloseCounterDialog';
+import CashMovementDialog from './CashMovementDialog';
+import { IS_DESKOPOS } from '../../services/backend';
 import {
   buildShiftReportHtml,
   canEditCounters,
@@ -164,6 +166,7 @@ const CashCountersView = () => {
   const [error, setError] = useState(null);
   const [dialog, setDialog] = useState(null); // { counter }
   const [closing, setClosing] = useState(null); // shift
+  const [movingCash, setMovingCash] = useState(null); // shift
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -219,10 +222,11 @@ const CashCountersView = () => {
     }
   };
 
-  const printReport = (s) => PrintService.printHtml(buildShiftReportHtml({
-    shift: s, kind: isOpenShift(s) ? 'X' : 'Z', counterName: shiftCounterName(s, counters), hotelName: state.hotelSettings?.name || '',
+  // The list has no totals for closed shifts, so the report reads the shift itself
+  const printReport = (s) => Promise.all([cashCounterService.getShift(s.id), cashCounterService.listMovements(s.id)]).then(([full, movements]) => PrintService.printHtml(buildShiftReportHtml({
+    shift: { ...s, ...full, movements }, kind: isOpenShift(s) ? 'X' : 'Z', counterName: shiftCounterName(s, counters), hotelName: state.hotelSettings?.name || '',
     formatPrice, formatTime: fmt, printedBy: userName,
-  })).catch((err) => toast({ title: 'Report print failed', description: err.message, status: 'error', duration: 5000, isClosable: true }));
+  }))).catch((err) => toast({ title: 'Report print failed', description: err.message, status: 'error', duration: 5000, isClosable: true }));
 
   if (loading) return <Center h="full" bg={pageBg}><Spinner /></Center>;
 
@@ -324,6 +328,7 @@ const CashCountersView = () => {
                             <Td>
                               <HStack justify="flex-end" spacing={1}>
                                 <Tooltip label="Shift report so far"><IconButton aria-label="Print shift report" icon={<Printer size={14} />} size="sm" variant="ghost" onClick={() => printReport(s)} /></Tooltip>
+                                {IS_DESKOPOS && <Button size="sm" variant="ghost" onClick={() => setMovingCash(s)}>Cash in / out</Button>}
                                 <Button size="sm" leftIcon={<Wallet size={14} />} onClick={() => setClosing(s)}>Close</Button>
                               </HStack>
                             </Td>
@@ -343,8 +348,8 @@ const CashCountersView = () => {
                 {closedShifts.length === 0 ? (
                   <Text fontSize="sm" color={muted} px={4} py={4}>No closed shifts yet.</Text>
                 ) : (
-                  <Table size="sm" minW="820px">
-                    <Thead bg={headBg}><Tr><Th>Closed</Th><Th>Counter</Th><Th>Cashier</Th><Th isNumeric>Expected</Th><Th isNumeric>Counted</Th><Th>Difference</Th><Th>Closed by</Th><Th w="48px" /></Tr></Thead>
+                  <Table size="sm" minW="960px">
+                    <Thead bg={headBg}><Tr><Th>Closed</Th><Th>Counter</Th><Th>Cashier</Th><Th isNumeric>Expected</Th><Th isNumeric>Counted</Th><Th>Difference</Th><Th>Closed by</Th><Th>Notes</Th><Th w="48px" /></Tr></Thead>
                     <Tbody>
                       {closedShifts.map((s) => {
                         const f = shiftFigures(s);
@@ -358,6 +363,14 @@ const CashCountersView = () => {
                             <Td isNumeric>{f.counted != null ? formatPrice(f.counted) : '—'}</Td>
                             <Td><Text as="span" color={off ? (f.variance < 0 ? 'red.500' : 'orange.500') : 'green.600'} fontWeight="600">{describeVariance(f.variance, formatPrice)}</Text></Td>
                             <Td fontSize="sm">{s.closed_by_name && s.closed_by_name !== s.cashier_name ? <>{s.closed_by_name} <Badge ml={1}>for cashier</Badge></> : (s.closed_by_name || '—')}</Td>
+                            <Td fontSize="sm" maxW="260px" whiteSpace="normal">
+                              {s.close_notes || s.notes ? (
+                                <>
+                                  {s.close_notes && <Text>{s.close_notes}</Text>}
+                                  {s.notes && <Text fontSize="xs" color={muted}>At opening: {s.notes}</Text>}
+                                </>
+                              ) : <Text as="span" color={muted}>—</Text>}
+                            </Td>
                             <Td><IconButton aria-label="Print shift report" icon={<Printer size={14} />} size="sm" variant="ghost" onClick={() => printReport(s)} /></Td>
                           </Tr>
                         );
@@ -381,6 +394,10 @@ const CashCountersView = () => {
           changed();
         }}
       />
+
+      <CashMovementDialog isOpen={!!movingCash} onClose={() => setMovingCash(null)} shift={movingCash}
+        counterName={movingCash ? shiftCounterName(movingCash, counters) : ''} formatPrice={formatPrice} timeZone={timeZone}
+        decimals={region.decimals} currencySymbol={currencySymbol} onSaved={load} />
 
       <CloseCounterDialog
         isOpen={!!closing}

@@ -79,12 +79,15 @@ class SettlementService {
    * @param {string} [args.approvalId] - manager approval (Credit Pay without permission)
    * @param {string} [args.idempotencyKey] - same key for retries of the same settlement
    * @param {number} [args.cashRegisterId] - the cashier's open counter shift, so the takings count toward it
+   * @param {Array} [args.parts] - one bill paid in parts: [{ method, amount, reference, cardType, cash }]
+   *   (utils/splitPayment.toPayments); replaces method, reference, cardType and cash
    */
   async settle(args) {
     try {
       return await this._settleOnServer(args);
     } catch (error) {
       if (!isMissingEndpoint(error)) throw error;
+      if (args.parts) throw new Error('This server cannot take a payment in parts. Choose one payment method.');
       return this._settleInSteps(args);
     }
   }
@@ -94,7 +97,7 @@ class SettlementService {
    */
   async _settleOnServer({
     orderId, expectedAmountDue, method, reference = '', cardType = 'credit', guest = null, customer = null, notes = '',
-    tip = null, cash = null, approvalId = null, idempotencyKey = newIdempotencyKey(), cashRegisterId = null,
+    tip = null, cash = null, approvalId = null, idempotencyKey = newIdempotencyKey(), cashRegisterId = null, parts = null,
   }) {
     if (method.kind === 'room_charge' && !guest?.guest_id) throw new Error('Choose the in-house guest to charge.');
     if (method.kind === 'outstanding' && (!customer?.name?.trim() || !customer?.phone?.trim())) {
@@ -116,15 +119,15 @@ class SettlementService {
     };
     if (cashRegisterId != null) body.cash_register = cashRegisterId;
     if (method.kind === 'payment' && Number(expectedAmountDue) > AMOUNT_TOLERANCE) {
-      body.payments.push({
-        method: method.key === 'card' && cardType === 'debit' ? 'debit_card' : method.backendMethod,
-        amount,
-        reference: reference.trim(),
-        channel: method.channel ? method.channel.toLowerCase() : null,
-        card_type: method.key === 'card' ? cardType : null,
-        amount_received: cash ? money2(cash.received) : null,
-        change_returned: cash ? money2(cash.change) : null,
-      });
+      body.payments = (parts || [{ method, amount: expectedAmountDue, reference, cardType, cash }]).map((part) => ({
+        method: part.method.key === 'card' && part.cardType === 'debit' ? 'debit_card' : part.method.backendMethod,
+        amount: money2(part.amount),
+        reference: part.reference.trim(),
+        channel: part.method.channel ? part.method.channel.toLowerCase() : null,
+        card_type: part.method.key === 'card' ? part.cardType : null,
+        amount_received: part.cash ? money2(part.cash.received) : null,
+        change_returned: part.cash ? money2(part.cash.change) : null,
+      }));
     }
 
     let data;

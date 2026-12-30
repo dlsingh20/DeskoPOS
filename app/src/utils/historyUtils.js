@@ -235,7 +235,12 @@ export const classifyBill = (order, outstanding = null) => {
     subtotal: round2(money(order.subtotal)),
     tax: round2(money(order.tax_amount)),
     discount: round2(money(order.discount_amount)),
-    charges: round2(money(order.service_charge)),
+    serviceCharge: round2(money(order.service_charge)),
+    packingCharge: round2(money(order.packing_charge)),
+    deliveryCharge: round2(money(order.delivery_charge)),
+    roundOff: round2(money(order.round_off)),
+    // Everything added to the food before tax
+    charges: round2(money(order.service_charge) + money(order.packing_charge) + money(order.delivery_charge)),
     paid,
     pendingConfirmation,
     refunded,

@@ -10,6 +10,7 @@ import {
   useColorModeValue,
 } from '@chakra-ui/react';
 import { Users, ShoppingBag, Truck, Home, Printer, Clock } from 'lucide-react';
+import { getKitchenLines, getKitchenTime } from '../../utils/fineDineUtils';
 
 const KOTReceiptCard = ({ order, onClick, onDoubleClick, zIndex = 5, onHover, isPinned = false, onPinToggle, onPrint, onDragStart, onDragEnd, isDragging = false, cardHeight, rowSpan = 1 }) => {
   const clickTimer = useRef(null);
@@ -58,16 +59,17 @@ const KOTReceiptCard = ({ order, onClick, onDoubleClick, zIndex = 5, onHover, is
     }
   };
   
+  const { lines, newSince } = getKitchenLines(order);
+  // A new round starts the clock again
+  const startedAt = getKitchenTime(order);
+
   // Countdown timer from pending through preparing status
   useEffect(() => {
     // Show timer for pending, confirmed, and preparing statuses
     if (status === 'pending' || status === 'confirmed' || status === 'preparing') {
-      // Use order's created_at as the start time (when order was placed)
-      const orderStartTime = order.created_at || order.order_time;
-      
       const updateTimer = () => {
         const now = Date.now();
-        const startTime = new Date(orderStartTime).getTime();
+        const startTime = new Date(startedAt).getTime();
         const elapsed = now - startTime;
         const targetTime = 15 * 60 * 1000; // 15 minutes in milliseconds
         const remaining = targetTime - elapsed;
@@ -92,7 +94,7 @@ const KOTReceiptCard = ({ order, onClick, onDoubleClick, zIndex = 5, onHover, is
     } else {
       setRemainingTime(null);
     }
-  }, [status, order.created_at, order.order_time]);
+  }, [status, startedAt]);
   
   // Get timer color based on remaining time
   const getTimerColor = () => {
@@ -133,8 +135,8 @@ const KOTReceiptCard = ({ order, onClick, onDoubleClick, zIndex = 5, onHover, is
       h={cardHeight ? `${cardHeight}px` : 'fit-content'}
       overflowY="auto"
       bg={bgColor}
-      borderWidth={isPinned ? "2px" : "1px"}
-      borderColor={isPinned ? "blue.500" : borderColor}
+      borderWidth={isPinned || newSince ? "2px" : "1px"}
+      borderColor={isPinned ? "blue.500" : (newSince ? "red.500" : borderColor)}
       borderStyle="solid"
       borderRadius="md"
       p={1}
@@ -229,23 +231,27 @@ const KOTReceiptCard = ({ order, onClick, onDoubleClick, zIndex = 5, onHover, is
           />
         </HStack>
         
-        {/* Items List - Show all items */}
-        {order.items && order.items.length > 0 && (
+        {/* Items List: the new round marked, dishes taken off after sending struck through */}
+        {lines.length > 0 && (
           <VStack 
             spacing={0} 
             align="stretch" 
             pt={0}
           >
-            {order.items.map((item, idx) => (
-              <Text 
-                key={idx} 
-                fontSize="xs" 
-                noOfLines={1}
-                color={textColor}
-                fontWeight="500"
-              >
-                {item.quantity}x {item.menu_item_name || item.name}
-              </Text>
+            {lines.map(({ item, quantity, isNew, isCancelled }) => (
+              <HStack key={item.id} spacing={1} align="center">
+                {isNew && <Badge colorScheme="red" variant="solid" fontSize="9px" lineHeight="1.3" px={1} flexShrink={0}>NEW</Badge>}
+                <Text
+                  fontSize="xs"
+                  noOfLines={1}
+                  color={isCancelled ? 'red.500' : textColor}
+                  fontWeight={isNew ? '700' : '500'}
+                  textDecoration={isCancelled ? 'line-through' : 'none'}
+                  title={isCancelled ? 'Cancelled: do not make' : undefined}
+                >
+                  {quantity}x {item.menu_item_name || item.name}
+                </Text>
+              </HStack>
             ))}
           </VStack>
         )}

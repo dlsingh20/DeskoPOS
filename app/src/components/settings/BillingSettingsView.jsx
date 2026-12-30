@@ -16,6 +16,7 @@ import {
   Icon,
   Input,
   InputGroup,
+  InputLeftAddon,
   InputRightAddon,
   Radio,
   RadioGroup,
@@ -32,7 +33,9 @@ import ApiClient from '../../services/ApiClient';
 import hotelService from '../../services/HotelService';
 import taxService from '../../services/TaxService';
 import { usePOS } from '../../context/POSContext';
-import { exampleBill } from '../../utils/billingExample';
+import { exampleBill, typicalTaxes } from '../../utils/billingExample';
+import { resolveRegionalFormat } from '../../utils/regionalFormat';
+import { chargeError } from '../../utils/chargeInput';
 
 const SETTINGS_URL = '/api/pos/api/settings/';
 
@@ -51,6 +54,9 @@ const fromServer = (s) => {
     serviceOn: rate > 0,
     serviceRate: rate > 0 ? String(rate) : '',
     dineInOnly: !!s.service_charge_dine_in_only,
+    serviceTaxed: s.service_charge_taxed !== false,
+    packingCharge: String(parseFloat(s.packing_charge) || 0),
+    deliveryCharge: String(parseFloat(s.delivery_charge) || 0),
     pricesIncludeTax: !!s.prices_include_tax,
     roundingMode: s.rounding_mode || 'nearest',
     discountLimit: s.cashier_discount_limit != null ? String(parseFloat(s.cashier_discount_limit)) : '10',
@@ -60,6 +66,9 @@ const fromServer = (s) => {
 const toServer = (f) => ({
   service_charge_rate: f.serviceOn ? Number(f.serviceRate) : 0,
   service_charge_dine_in_only: f.dineInOnly,
+  service_charge_taxed: f.serviceTaxed,
+  packing_charge: f.packingCharge.trim(),
+  delivery_charge: f.deliveryCharge.trim(),
   prices_include_tax: f.pricesIncludeTax,
   rounding_mode: f.roundingMode,
   cashier_discount_limit: Number(f.discountLimit),
@@ -98,8 +107,9 @@ const YesNo = ({ value, onChange, name }) => (
 );
 
 const BillingSettingsView = () => {
-  const { state } = usePOS();
+  const { state, getCurrencySymbol } = usePOS();
   const restaurant = state.selectedRestaurant;
+  const region = useMemo(() => resolveRegionalFormat(state.hotelSettings), [state.hotelSettings]);
   const toast = useToast();
   const [form, setForm] = useState(null);
   const [saved, setSaved] = useState(null);
@@ -125,14 +135,17 @@ const BillingSettingsView = () => {
     return () => { cancelled = true; };
   }, []);
 
-  // The example uses this restaurant's percentage taxes added up (e.g. VAT 7%)
+  // The example uses the taxes most menu categories have, added up (e.g. CGST + SGST 5%)
   useEffect(() => {
     if (!restaurant) return undefined;
     let cancelled = false;
-    taxService.listTaxes(restaurant.id)
-      .then(({ taxes }) => {
+    Promise.all([
+      taxService.listTaxes(restaurant.id),
+      ApiClient.get(`/api/pos/api/menu-categories/?restaurant_id=${restaurant.id}&page_size=200`).then(({ data }) => data.results || data).catch(() => []),
+    ])
+      .then(([{ taxes }, categories]) => {
         if (cancelled) return;
-        const percent = taxes.filter((t) => t.is_active !== false && t.type === 'percentage');
+        const percent = typicalTaxes(taxes, categories);
         setTaxRate(percent.length ? { rate: percent.reduce((sum, t) => sum + (parseFloat(t.rate) || 0), 0), names: percent.map((t) => t.name) } : null);
       })
       .catch(() => {});
@@ -144,6 +157,8 @@ const BillingSettingsView = () => {
   const errors = form ? {
     serviceRate: form.serviceOn ? percentError(form.serviceRate, { positive: true }) : null,
     discountLimit: percentError(form.discountLimit),
+    packingCharge: chargeError(form.packingCharge, region.decimals),
+    deliveryCharge: chargeError(form.deliveryCharge, region.decimals),
   } : {};
   const isValid = !Object.values(errors).some(Boolean);
   const isDirty = !!form && JSON.stringify(form) !== JSON.stringify(saved);
@@ -154,7 +169,7 @@ const BillingSettingsView = () => {
     const rate = taxRate?.rate ?? 7;
     const serviceRate = form.serviceOn && !errors.serviceRate ? Number(form.serviceRate) : 0;
     const price = form.pricesIncludeTax ? round2(100 * (1 + rate / 100)) : 100;
-    return { rate, names: taxRate?.names || ['VAT'], serviceRate, price, ...exampleBill({ price, taxRate: rate, serviceRate, pricesIncludeTax: form.pricesIncludeTax }) };
+    return { rate, names: taxRate?.names || ['VAT'], serviceRate, price, ...exampleBill({ price, taxRate: rate, serviceRate, serviceTaxed: form.serviceTaxed, pricesIncludeTax: form.pricesIncludeTax }) };
   }, [form, taxRate, errors.serviceRate]);
 
   const handleSave = async () => {
@@ -219,7 +234,7 @@ const BillingSettingsView = () => {
 
         <Grid templateColumns={{ base: '1fr', lg: 'minmax(0, 1fr) 360px' }} gap={5} alignItems="start">
           <VStack align="stretch" spacing={5}>
-            <Section title="Service charge" subtitle="Added on top of the bill. Taxes are charged on it too.">
+            <Section title="Service charge" subtitle="Added on top of the bill. A guest can ask for it to be taken off: use Remove next to it on the bill.">
               <FormControl display="flex" alignItems="center" gap={3} mb={form.serviceOn ? 4 : 0}>
                 <Switch id="service-on" isChecked={form.serviceOn}
                   onChange={(e) => set({ serviceOn: e.target.checked, serviceRate: e.target.checked && !form.serviceRate ? '10' : form.serviceRate })} />
@@ -240,8 +255,29 @@ const BillingSettingsView = () => {
                     <YesNo name="dine-in-only" value={form.dineInOnly} onChange={(v) => set({ dineInOnly: v })} />
                     <FormHelperText>Yes: takeaway and delivery bills have no service charge.</FormHelperText>
                   </FormControl>
+                  <FormControl>
+                    <FormLabel fontSize="sm">Charge tax on the service charge?</FormLabel>
+                    <YesNo name="service-taxed" value={form.serviceTaxed} onChange={(v) => set({ serviceTaxed: v })} />
+                    <FormHelperText>{region.country === 'IN' ? 'Ask your accountant which one applies to you.' : 'Follow the tax rules of your country.'}</FormHelperText>
+                  </FormControl>
                 </VStack>
               )}
+            </Section>
+
+            <Section title="Packing and delivery" subtitle="Added to new takeaway and delivery bills, before tax. The cashier can change it on each bill. Enter 0 for none.">
+              <HStack align="start" spacing={4} wrap="wrap">
+                {[['packingCharge', 'Packing charge', 'Takeaway and delivery bills'], ['deliveryCharge', 'Delivery charge', 'Delivery bills only']].map(([key, label, help]) => (
+                  <FormControl key={key} isInvalid={!!shown(key)} maxW="220px">
+                    <FormLabel fontSize="sm">{label}</FormLabel>
+                    <InputGroup>
+                      <InputLeftAddon>{getCurrencySymbol()}</InputLeftAddon>
+                      <Input inputMode="decimal" value={form[key]} onChange={(e) => set({ [key]: e.target.value })} />
+                    </InputGroup>
+                    <FormErrorMessage>{shown(key)}</FormErrorMessage>
+                    <FormHelperText>{help}</FormHelperText>
+                  </FormControl>
+                ))}
+              </HStack>
             </Section>
 
             <Section title="Tax">
@@ -287,7 +323,7 @@ const BillingSettingsView = () => {
                 <Box borderTopWidth="1px" my={2} />
                 <Flex justify="space-between" fontWeight="700"><Text>Total</Text><Text>{fmt(example.total)}</Text></Flex>
               </Box>
-              <Text fontSize="xs" color={muted} mt={2}>Before rounding. Tax is charged on {example.serviceRate > 0 ? 'the price and the service charge' : 'the price'}.</Text>
+              <Text fontSize="xs" color={muted} mt={2}>Before rounding. Tax is charged on {example.serviceRate > 0 && form.serviceTaxed ? 'the price and the service charge' : 'the price'}.</Text>
             </Section>
           )}
         </Grid>

@@ -15,7 +15,7 @@ import {
   useColorModeValue,
   useToast,
 } from '@chakra-ui/react';
-import { Plus, ShoppingBag } from 'lucide-react';
+import { Bike, Plus, ShoppingBag } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { usePOS } from '../../context/POSContext';
 import { useAccess } from '../../context/AccessContext';
@@ -32,6 +32,7 @@ import AddTableDialog from './AddTableDialog';
 import useOrderActions from './useOrderActions';
 import { TOUCH_TARGETS } from './responsive';
 import SettlePaymentModal from '../payment/SettlePaymentModal';
+import { IS_DESKOPOS } from '../../services/backend';
 import {
   compareTables,
   getOrderStartTime,
@@ -40,6 +41,7 @@ import {
   getTableLabel,
   groupOrdersByTable,
   isMergedOrder,
+  isDeliveryOrder,
   isDineInOrder,
   isTakeawayOrder,
 } from '../../utils/fineDineUtils';
@@ -71,8 +73,50 @@ const SectionHeader = ({ title, count, accent }) => {
   );
 };
 
+const byStartTime = (a, b) => new Date(getOrderStartTime(a)) - new Date(getOrderStartTime(b));
+
+/** Orders without a table (takeaway or delivery), with a tile to start a new one */
+const OrderSection = ({ title, label, accent, icon: IconComponent, orders, emptyText, showEmpty, dimmed, onNew, renderCard }) => {
+  const border = useColorModeValue('gray.300', 'gray.600');
+  const color = useColorModeValue('gray.500', 'gray.400');
+  return (
+    <Box as="section" aria-label={`${label} orders`} mb={8} opacity={dimmed ? 0.4 : 1} pointerEvents={dimmed ? 'none' : 'auto'}>
+      <SectionHeader title={title} count={orders.length} accent={accent} />
+      <Grid {...CARD_GRID}>
+        <Box
+          as="button"
+          h="112px"
+          borderWidth="1.5px"
+          borderStyle="dashed"
+          borderColor={border}
+          borderRadius="14px"
+          color={color}
+          display="flex"
+          flexDirection="column"
+          alignItems="center"
+          justifyContent="center"
+          gap={1}
+          _hover={{ borderColor: 'blue.400', color: 'blue.500' }}
+          _focusVisible={{ outline: '2px solid', outlineColor: 'blue.400', outlineOffset: '2px' }}
+          onClick={onNew}
+        >
+          <Plus size={20} />
+          <Text fontSize="xs" fontWeight="600">New {label.toLowerCase()}</Text>
+        </Box>
+        {orders.map(renderCard)}
+      </Grid>
+      {showEmpty && orders.length === 0 && (
+        <HStack spacing={2} color="gray.500" mt={3} fontSize="sm">
+          <IconComponent size={14} />
+          <Text>{emptyText}</Text>
+        </HStack>
+      )}
+    </Box>
+  );
+};
+
 /**
- * Fine Dine home screen: Dine In tables and Take Away orders, with the action toolbar.
+ * Fine Dine home screen: Dine In tables, Take Away and Delivery orders, with the action toolbar.
  */
 const FineDineDashboard = () => {
   const { state, loadTables, formatPrice } = usePOS();
@@ -83,8 +127,6 @@ const FineDineDashboard = () => {
   const restaurant = state.selectedRestaurant;
 
   const bg = useColorModeValue('gray.50', 'gray.900');
-  const newTileBorder = useColorModeValue('gray.300', 'gray.600');
-  const newTileColor = useColorModeValue('gray.500', 'gray.400');
 
   const [orders, setOrders] = useState([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
@@ -171,10 +213,8 @@ const FineDineDashboard = () => {
 
   const tables = useMemo(() => [...(state.tables || [])].sort(compareTables), [state.tables]);
   const dineInOrders = useMemo(() => orders.filter(isDineInOrder), [orders]);
-  const takeawayOrders = useMemo(
-    () => orders.filter(isTakeawayOrder).sort((a, b) => new Date(getOrderStartTime(a)) - new Date(getOrderStartTime(b))),
-    [orders]
-  );
+  const takeawayOrders = useMemo(() => orders.filter(isTakeawayOrder).sort(byStartTime), [orders]);
+  const deliveryOrders = useMemo(() => orders.filter(isDeliveryOrder).sort(byStartTime), [orders]);
   const ordersByTable = useMemo(() => groupOrdersByTable(dineInOrders, tables), [dineInOrders, tables]);
 
   // ---- Actions -------------------------------------------------------------
@@ -289,6 +329,23 @@ const FineDineDashboard = () => {
 
   const initialLoading = loadingOrders && !lastUpdated;
 
+  const renderOrderCard = (order) => (
+    <TableCard
+      key={order.id}
+      title={getShortOrderNumber(order)}
+      subtitle={order.customer_name || order.customer_phone || null}
+      orders={[order]}
+      now={now}
+      formatPrice={formatPrice}
+      busyAction={busy[order.id]}
+      onClick={() => setModal({ table: null, orderType: order.type, orderId: order.id, mode: 'edit' })}
+      onPrintKOT={(o) => printKOT(o)}
+      onSendToKitchen={(o) => sendToKitchen(o)}
+      onView={(o) => setModal({ table: null, orderType: o.type, orderId: o.id, mode: 'view' })}
+      onSettle={canSettle ? (o) => setSettleOrderId(o.id) : undefined}
+    />
+  );
+
   return (
     <Flex direction="column" h="full" bg={bg} sx={TOUCH_TARGETS}>
       <OrderActionToolbar
@@ -360,54 +417,33 @@ const FineDineDashboard = () => {
           )}
         </Box>
 
-        {/* TAKE AWAY */}
-        <Box as="section" aria-label="Take away orders" opacity={mergeMode ? 0.4 : 1} pointerEvents={mergeMode ? 'none' : 'auto'}>
-          <SectionHeader title="TAKE AWAY" count={takeawayOrders.length} accent="orange.400" />
-          <Grid {...CARD_GRID}>
-            <Box
-              as="button"
-              h="112px"
-              borderWidth="1.5px"
-              borderStyle="dashed"
-              borderColor={newTileBorder}
-              borderRadius="14px"
-              color={newTileColor}
-              display="flex"
-              flexDirection="column"
-              alignItems="center"
-              justifyContent="center"
-              gap={1}
-              _hover={{ borderColor: 'blue.400', color: 'blue.500' }}
-              _focusVisible={{ outline: '2px solid', outlineColor: 'blue.400', outlineOffset: '2px' }}
-              onClick={() => setModal({ table: null, orderType: 'takeaway', orderId: null, mode: 'edit' })}
-            >
-              <Plus size={20} />
-              <Text fontSize="xs" fontWeight="600">New takeaway</Text>
-            </Box>
-            {takeawayOrders.map((order) => (
-              <TableCard
-                key={order.id}
-                title={getShortOrderNumber(order)}
-                subtitle={order.customer_name || null}
-                orders={[order]}
-                now={now}
-                formatPrice={formatPrice}
-                busyAction={busy[order.id]}
-                onClick={() => setModal({ table: null, orderType: order.type, orderId: order.id, mode: 'edit' })}
-                onPrintKOT={(o) => printKOT(o)}
-                onSendToKitchen={(o) => sendToKitchen(o)}
-                onView={(o) => setModal({ table: null, orderType: o.type, orderId: o.id, mode: 'view' })}
-                onSettle={canSettle ? (o) => setSettleOrderId(o.id) : undefined}
-              />
-            ))}
-          </Grid>
-          {!initialLoading && takeawayOrders.length === 0 && (
-            <HStack spacing={2} color="gray.500" mt={3} fontSize="sm">
-              <ShoppingBag size={14} />
-              <Text>No open takeaway orders.</Text>
-            </HStack>
-          )}
-        </Box>
+        <OrderSection
+          title="TAKE AWAY"
+          label="Takeaway"
+          accent="orange.400"
+          icon={ShoppingBag}
+          orders={takeawayOrders}
+          emptyText="No open takeaway orders."
+          showEmpty={!initialLoading}
+          dimmed={mergeMode}
+          onNew={() => setModal({ table: null, orderType: 'takeaway', orderId: null, mode: 'edit' })}
+          renderCard={renderOrderCard}
+        />
+
+        {(IS_DESKOPOS || deliveryOrders.length > 0) && (
+          <OrderSection
+            title="DELIVERY"
+            label="Delivery"
+            accent="purple.400"
+            icon={Bike}
+            orders={deliveryOrders}
+            emptyText="No open delivery orders."
+            showEmpty={!initialLoading}
+            dimmed={mergeMode}
+            onNew={() => setModal({ table: null, orderType: 'delivery', orderId: null, mode: 'edit' })}
+            renderCard={renderOrderCard}
+          />
+        )}
       </Box>
 
       {modal && (
