@@ -282,8 +282,8 @@ def test_orders_take_the_service_charge_from_the_settings(shop):
     assert api.patch(f'{POS}/settings/', {'service_charge_rate': '10', 'service_charge_dine_in_only': True},
                      format='json').status_code == 200
     order = place(api, outlet, table, (paneer, 2, ''))
-    # 500 + 50 service; CGST and SGST 2.5% each of 550
-    assert (order['subtotal'], order['service_charge'], order['tax_amount'], order['total_amount']) ==         ('500.00', '50.00', '27.50', '578.00')  # 577.50 rounded to the rupee
+    # 500 + 50 service; India: CGST and SGST 2.5% each of the food only
+    assert (order['subtotal'], order['service_charge'], order['tax_amount'], order['total_amount']) ==         ('500.00', '50.00', '25.00', '575.00')
     assert order['service_charge_rate'] == '10.00'
     takeaway = place(api, outlet, None, (naan, 1, ''))
     assert takeaway['service_charge'] == '0.00'

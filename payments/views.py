@@ -111,6 +111,66 @@ def remove_discount(request, pk):
     return Response(_fresh(request, order.id))
 
 
+# ---- Service, packing and delivery charges -------------------------------------
+
+def _check_not_below_paid(order):
+    if order.total_amount < order.amount_paid:
+        raise Conflict('The new total would be less than the amount already paid.', code='below_paid')
+
+
+@api_view(['DELETE', 'POST'])
+@permission_classes([require('bill.settle')])
+def service_charge(request, pk):
+    """
+    DELETE takes the service charge off this bill (the guest may refuse it, so no approval is needed);
+    POST puts it back. Who did it stays on the bill, in its timeline and in the audit log.
+    """
+    order = _locked_order(request, pk)
+    if not order.service_charge_rate:
+        raise Conflict('This bill has no service charge.', code='no_service_charge')
+    removing = request.method == 'DELETE'
+    if removing != bool(order.service_charge_removed_by_id):
+        before = order.service_charge
+        order.service_charge_removed_by = request.user if removing else None
+        recalculate(order, request.tenant)
+        _check_not_below_paid(order)
+        action = 'service_charge_removed' if removing else 'service_charge_restored'
+        amount = _money(request, before if removing else order.service_charge)
+        record(order, action, request.user, amount=amount)
+        audit.record(request, f'order.{action}', 'order', order.id,
+                     after={'order_number': order.order_number, 'amount': amount})
+    return Response(_fresh(request, order.id))
+
+
+class ChargesSerializer(serializers.Serializer):
+    packing_charge = MoneyField(required=False, max_value=100000)
+    delivery_charge = MoneyField(required=False, max_value=100000)
+
+
+@api_view(['PATCH'])
+@permission_classes([require('bill.settle')])
+def order_charges(request, pk):
+    """Change the packing charge (any order) or the delivery charge (delivery orders) on an open bill."""
+    body = ChargesSerializer(data=request.data, context={'request': request})
+    body.is_valid(raise_exception=True)
+    changes = body.validated_data
+    order = _locked_order(request, pk)
+    if changes.get('delivery_charge') and order.type != 'delivery':
+        raise ApiError('Only a delivery order has a delivery charge.', code='invalid',
+                       fields={'delivery_charge': ['Only for delivery orders.']})
+    before = {f: _money(request, getattr(order, f)) for f in changes}
+    after = {f: _money(request, v) for f, v in changes.items()}
+    if before != after:
+        for field, value in changes.items():
+            setattr(order, field, value)
+        recalculate(order, request.tenant)
+        _check_not_below_paid(order)
+        record(order, 'charges', request.user, before=before, after=after)
+        audit.record(request, 'order.charges', 'order', order.id, before=before,
+                     after={'order_number': order.order_number, **after})
+    return Response(_fresh(request, order.id))
+
+
 # ---- Settle -------------------------------------------------------------------
 
 class PaymentLineSerializer(serializers.Serializer):
@@ -146,14 +206,15 @@ class SettleSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(required=False, allow_null=True, allow_blank=True, max_length=100)
 
 
-def add_payment(request, order, shift, line, notes='', source='settle'):
+def add_payment(request, order, shift, line, notes='', source='settle', kept_tip=ZERO):
+    """kept_tip: a cash tip taken out of the change of this payment."""
     received = line.get('amount_received')
     change = None
     if line['method'] == 'cash' and received is not None:
         if received < line['amount']:
             raise ApiError('Cash received is less than the amount.', code='invalid',
                            fields={'amount_received': ['Less than the amount.']})
-        change = received - line['amount']
+        change = received - line['amount'] - kept_tip
     method = line['method']
     channel = (line.get('channel') or '').strip().lower()
     return Payment.objects.create(
@@ -172,7 +233,7 @@ def close_order(request, order, new_status):
     order.closed_by = request.user
     order.served_at = order.served_at or now
     if not order.invoice_number:
-        order.invoice_number = document_number(order.outlet, 'invoice', order.business_date)
+        order.invoice_number = document_number(order.outlet, 'invoice', order.business_date, request.tenant)
     order.items.filter(quantity__gt=0).exclude(status='cancelled').update(status='served')
     recalculate(order, request.tenant)  # payment status and version
     sync_order_tables(order)
@@ -222,7 +283,15 @@ def settle(request, pk):
     tip = data.get('tip')
     shift = shift_for_payment(request, order.outlet, data.get('cash_register')) if (lines or tip) else None
     notes = (data.get('notes') or '').strip()
-    payments = [add_payment(request, order, shift, line, notes if n == 0 else '') for n, line in enumerate(lines)]
+    # A cash tip stays in the drawer, so the guest gets that much less change
+    tip_left = tip['amount'] if tip and tip['method'] == 'cash' else ZERO
+    payments = []
+    for n, line in enumerate(lines):
+        kept = ZERO
+        if line['method'] == 'cash' and line.get('amount_received') is not None:
+            kept = min(tip_left, max(line['amount_received'] - line['amount'], ZERO))
+            tip_left -= kept
+        payments.append(add_payment(request, order, shift, line, notes if n == 0 else '', kept_tip=kept))
     order.amount_paid += paying
     tip_row = None
     if tip:
@@ -385,7 +454,7 @@ def refund(request, pk):
 
     total = sum((line['amount'] for line in data['refunds']), ZERO)
     row = Refund.objects.create(order=order, credit_note_number=document_number(order.outlet, 'credit_note',
-                                                                                 order.business_date),
+                                                                                 order.business_date, request.tenant),
                                 amount=total, reason=data['reason'], note=note, shift=shift, refunded_by=request.user,
                                 approved_by=approval.approver if approval else None)
     for line, method in zip(data['refunds'], methods):

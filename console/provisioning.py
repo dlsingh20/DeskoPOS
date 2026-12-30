@@ -69,7 +69,8 @@ def provision_tenant(*, name, business_type, country_code, outlet_name, admin_lo
     # Rows below belong to the new client
     tenancy.act_as_platform(tenant.id)
 
-    TenantSettings.objects.create()
+    # India: the consumer guidelines on service charge say not to charge GST on it. The client can change this
+    TenantSettings.objects.create(service_charge_taxed=country_code != 'IN')
     all_permissions = list(Permission.objects.all())
     admin_role = None
     for key, (role_name, can_login, defaults) in SYSTEM_ROLES.items():
