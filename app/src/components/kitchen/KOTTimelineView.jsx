@@ -16,6 +16,7 @@ import TimelineGrid from './TimelineGrid';
 import OrderDetailPanel from '../orders/OrderDetailPanel';
 import orderService from '../../services/OrderService';
 import PrintService from '../../services/PrintService';
+import { buildKOTTickets, getKitchenLines, getKitchenTime } from '../../utils/fineDineUtils';
 
 const KOTTimelineView = () => {
   const { state, formatPrice } = usePOS();
@@ -77,7 +78,7 @@ const KOTTimelineView = () => {
       // Filter out orders older than the selected time range
       const cutoff = new Date(Date.now() - timeRange * 60 * 1000);
       const filteredOrders = (ordersData || []).filter(order => {
-        const orderTime = new Date(order.created_at || order.order_time);
+        const orderTime = new Date(getKitchenTime(order));
         return orderTime >= cutoff;
       });
       
@@ -135,7 +136,7 @@ const KOTTimelineView = () => {
     const itemHeight = 14; // Reduced height per item line
     const padding = 4; // Minimal padding
     
-    const itemCount = order.items?.length || 0;
+    const itemCount = getKitchenLines(order).lines.length;
     const calculatedHeight = baseHeight + (itemCount * itemHeight) + padding;
     
     // Return calculated height without capping
@@ -144,8 +145,8 @@ const KOTTimelineView = () => {
   
   // Check if two orders overlap visually (based on card positions)
   const hasTimeOverlap = (order1, order2) => {
-    const time1 = new Date(order1.created_at || order1.order_time);
-    const time2 = new Date(order2.created_at || order2.order_time);
+    const time1 = new Date(getKitchenTime(order1));
+    const time2 = new Date(getKitchenTime(order2));
     const pos1 = calculatePosition(time1);
     const pos2 = calculatePosition(time2);
     const cardWidth = 140; // Width of KOT card
@@ -161,7 +162,7 @@ const KOTTimelineView = () => {
     const ITEM_HEIGHT = 12; // Actual height needed per item with xs font
     const PADDING = 10; // Minimal padding (p={1} = 4px total)
     
-    const itemCount = order.items?.length || 0;
+    const itemCount = getKitchenLines(order).lines.length;
     
     // Calculate total height needed
     const totalHeightNeeded = HEADER_HEIGHT + (itemCount * ITEM_HEIGHT) + PADDING;
@@ -304,27 +305,20 @@ const KOTTimelineView = () => {
   };
   
   // Handle print KOT via PrintService (supports both browser and companion app mode)
-  const handlePrintKOT = (order) => {
-    PrintService.printKOT({
-      orderNumber: order.order_number,
-      order_number: order.order_number,
-      tableNumber: order.table_number || order.type?.replace('_', ' ').toUpperCase() || 'TAKEAWAY',
-      table_number: order.table_number || '',
-      timestamp: order.created_at || order.order_time || new Date(),
-      items: (order.items || []).filter((item) => item.status !== 'cancelled'),
-      special_requests: order.special_requests || undefined,
-      restaurantId: order.restaurant,
-      serverId: order.server ?? null,
-      orderType: order.type,
-    });
-
-    toast({
-      title: 'Printing KOT',
-      description: `Order #${order.order_number?.toString().slice(-3).padStart(3, '0')}`,
-      status: 'info',
-      duration: 2000,
-      isClosable: true,
-    });
+  const handlePrintKOT = async (order) => {
+    try {
+      // One ticket per table, each with its KOT number
+      for (const ticket of buildKOTTickets(order)) await PrintService.printKOT(ticket);
+      toast({
+        title: 'KOT sent to printer',
+        description: `Order #${order.order_number?.toString().slice(-3).padStart(3, '0')}`,
+        status: 'success',
+        duration: 2000,
+        isClosable: true,
+      });
+    } catch (error) {
+      toast({ title: 'KOT print failed', description: error.message, status: 'error', duration: 6000, isClosable: true });
+    }
   };
   
   // Handle drag start
@@ -618,7 +612,7 @@ const KOTTimelineView = () => {
                     <Box
                       key={order.id}
                       position="absolute"
-                      left={`${calculatePosition(order.created_at || order.order_time)}px`}
+                      left={`${calculatePosition(getKitchenTime(order))}px`}
                       top="0"
                       h={`${cardHeight}px`}
                       transition="left 1s ease-out"

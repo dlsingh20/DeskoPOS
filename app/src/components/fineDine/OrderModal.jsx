@@ -13,7 +13,6 @@ import {
   Text,
   Badge,
   Button,
-  Input,
   Spinner,
   Center,
   AlertDialog,
@@ -41,6 +40,8 @@ import CurrentOrderSummary from './CurrentOrderSummary';
 import useOrderActions from './useOrderActions';
 import SettlePaymentModal from '../payment/SettlePaymentModal';
 import CancelOrderDialog from './CancelOrderDialog';
+import VoidItemDialog from './VoidItemDialog';
+import GuestDetails, { GuestFields } from './GuestDetails';
 import { TOUCH_TARGETS } from './responsive';
 import {
   isActiveOrder,
@@ -52,9 +53,14 @@ import {
   getLinkedTables,
   getOrderTableIds,
   getOrderTablesLabel,
+  getOrderPlace,
+  isDeliveryOrder,
+  isDineInOrder,
   isMergedOrder,
   KITCHEN_PENDING_STATUS,
+  reachedKitchen,
 } from '../../utils/fineDineUtils';
+import { guestErrors, guestFrom, toGuestBody } from '../../utils/guestDetails';
 
 const STATUS_COLORS = {
   pending: 'yellow',
@@ -90,17 +96,18 @@ const OrderModal = ({
   const compactFooter = useBreakpointValue({ base: true, md: false }, { fallback: 'md' });
   const panelBg = useColorModeValue('gray.50', 'gray.900');
   const mutedColor = useColorModeValue('gray.500', 'gray.400');
-  const inputBg = useColorModeValue('white', 'gray.800');
 
   const [order, setOrder] = useState(null);
   const [loadingOrder, setLoadingOrder] = useState(false);
   const [mode, setMode] = useState(initialMode);
   const [draft, setDraft] = useState([]);
   const [query, setQuery] = useState('');
-  const [customerName, setCustomerName] = useState('');
+  const [guest, setGuest] = useState(guestFrom(null));
+  const [showGuestErrors, setShowGuestErrors] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [busyItemId, setBusyItemId] = useState(null);
   const [pendingRemoval, setPendingRemoval] = useState(null);
+  const [voiding, setVoiding] = useState(null); // { item, quantity }: a line the kitchen's order already has
   const [settleOpen, setSettleOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [unmerging, setUnmerging] = useState(false);
@@ -112,7 +119,7 @@ const OrderModal = ({
     onChanged?.();
   }, [onChanged]);
 
-  const { busy, printKOT, printBill, sendToKitchen } = useOrderActions({ onOrderChanged: handleOrderChanged });
+  const { busy, printKOT, printBill, printCancelTicket, sendToKitchen } = useOrderActions({ onOrderChanged: handleOrderChanged });
 
   /** Find an open order already on this table, or the bill it's merged into (from any terminal) */
   const findOpenTableOrder = useCallback(async () => {
@@ -137,7 +144,9 @@ const OrderModal = ({
 
     setDraft([]);
     setQuery('');
-    setCustomerName('');
+    setGuest(guestFrom(null));
+    setShowGuestErrors(false);
+    setVoiding(null);
     setMode(initialMode);
     setOrder(null);
 
@@ -212,8 +221,22 @@ const OrderModal = ({
 
   // ---- Server actions ------------------------------------------------------
 
+  const isDelivery = order ? isDeliveryOrder(order) : orderType === 'delivery';
+
+  /** Number the unsent items on a KOT; the items stay on the order if that fails */
+  const sendKot = async (id) => {
+    try {
+      return await orderService.sendKot(id);
+    } catch (error) {
+      toast({ title: 'KOT not recorded', description: `${error.message}. The items are on the order.`, status: 'warning', duration: 6000, isClosable: true });
+      return null;
+    }
+  };
+
   const placeOrder = async (printAfter) => {
     if (submittingRef.current || draft.length === 0) return;
+    setShowGuestErrors(true);
+    if (!table && Object.keys(guestErrors(guest, isDelivery)).length) return;
     submittingRef.current = true;
     setSubmitting(true);
     try {
@@ -235,7 +258,7 @@ const OrderModal = ({
         restaurant: restaurant.id,
         table: table?.id ?? null,
         type: orderType,
-        customer_name: customerName.trim() || null,
+        ...(table ? {} : toGuestBody(guest, isDelivery)),
         items: draft.map(({ menuItem, quantity, note }) => ({
           menu_item: menuItem.id,
           quantity,
@@ -245,6 +268,8 @@ const OrderModal = ({
       });
 
       setDraft([]);
+      // "Place & print KOT" gives the kitchen its order, so the printed ticket has its KOT number
+      if (printAfter && IS_DESKOPOS) await sendKot(created.id);
       const fresh = await refreshOrder(created.id).catch(() => { setOrder(created); return created; });
       toast({ title: 'Order placed', description: `${getShortOrderNumber(fresh)}${table ? ` · Table ${getTableLabel(table)}` : ''}`, status: 'success', duration: 3000 });
       onChanged?.();
@@ -285,19 +310,9 @@ const OrderModal = ({
     }
     // DeskoPOS: items added to an order the kitchen already has go on their own numbered KOT
     let kot = null;
-    if (IS_DESKOPOS && added.length && fresh.status !== KITCHEN_PENDING_STATUS) {
-      try {
-        kot = await orderService.sendKot(order.id);
-        if (kot) fresh = await refreshOrder(order.id).catch(() => fresh);
-      } catch (error) {
-        toast({
-          title: 'KOT not recorded',
-          description: `${error.message}. The items are on the order.`,
-          status: 'warning',
-          duration: 6000,
-          isClosable: true,
-        });
-      }
+    if (IS_DESKOPOS && added.length && (printAfter || fresh.status !== KITCHEN_PENDING_STATUS)) {
+      kot = await sendKot(order.id);
+      if (kot) fresh = await refreshOrder(order.id).catch(() => fresh);
     }
     onChanged?.();
 
@@ -329,20 +344,20 @@ const OrderModal = ({
    *
    * @param {Object} item - saved order item
    * @param {number} newQuantity - 0 removes the item
+   * @param {Object} [taken] - { reason, printTicket } from the "Take off" dialog, for a void
    */
-  const changeItem = async (item, newQuantity) => {
+  const changeItem = async (item, newQuantity, taken = null) => {
     const removing = newQuantity <= 0;
-    const sentToKitchen = order.status !== KITCHEN_PENDING_STATUS;
     const description = removing
       ? `Remove ${item.quantity} x ${item.menu_item_name}`
       : `Reduce ${item.menu_item_name} from ${item.quantity} to ${newQuantity}`;
 
     let approver = null;
-    if (sentToKitchen && newQuantity < item.quantity) {
+    if (taken) {
       approver = await requestApproval({
         permission: 'order.void_items',
         title: description,
-        detail: `${item.menu_item_name} was already sent to the kitchen.`,
+        detail: `Reason: ${taken.reason}.`,
         orderId: order.id,
         context: { order_item_id: item.id, quantity: item.quantity - Math.max(0, newQuantity) },
       });
@@ -354,7 +369,7 @@ const OrderModal = ({
       if (approver) {
         await orderService.voidOrderItem(item.id, {
           quantity: item.quantity - Math.max(0, newQuantity),
-          reason: description,
+          reason: taken.reason,
           approvalId: approver.approvalId,
           // Older backends: change the line and keep the approval in the order notes
           fallback: async () => {
@@ -370,8 +385,18 @@ const OrderModal = ({
       } else {
         await orderService.updateOrderItemQuantity(order.id, item.id, newQuantity);
       }
+      if (taken?.printTicket) printCancelTicket(order, [{ item, quantity: item.quantity - Math.max(0, newQuantity) }], taken.reason);
       await refreshOrder(order.id);
       if (removing) toast({ title: `Removed ${item.menu_item_name}`, status: 'success', duration: 2500 });
+      else if (IS_DESKOPOS && item.kot_number != null && newQuantity > item.quantity) {
+        toast({
+          title: `${newQuantity - item.quantity} more ${item.menu_item_name} added`,
+          description: 'The kitchen does not have it yet. Press "Print KOT" to send it.',
+          status: 'info',
+          duration: 5000,
+          isClosable: true,
+        });
+      }
       onChanged?.();
     } catch (error) {
       toast({ title: removing ? 'Could not remove item' : 'Could not update quantity', description: error.message, status: 'error', duration: 5000, isClosable: true });
@@ -381,6 +406,11 @@ const OrderModal = ({
   };
 
   const changeSavedQuantity = async (item, quantity) => {
+    // Once the kitchen has the order, taking something off is a void: ask why
+    if (order.status !== KITCHEN_PENDING_STATUS && quantity < item.quantity) {
+      setVoiding({ item, quantity: item.quantity - Math.max(0, quantity) });
+      return;
+    }
     if (quantity <= 0) {
       setPendingRemoval(item);
       return;
@@ -427,8 +457,8 @@ const OrderModal = ({
   // ---- Render --------------------------------------------------------------
 
   const editable = mode === 'edit' && (!order || isEditableOrder(order));
-  const isTakeaway = orderType !== 'dine_in' || (order && order.type !== 'dine_in');
-  const title = table ? `Table ${getTableLabel(table)}` : isTakeaway ? 'Takeaway' : 'Order';
+  const offPremises = order ? !isDineInOrder(order) : orderType !== 'dine_in';
+  const title = table ? `Table ${getTableLabel(table)}` : getOrderPlace(order || { type: orderType });
   const actionBusy = order ? busy[order.id] : null;
   const draftCount = draft.reduce((sum, line) => sum + line.quantity, 0);
 
@@ -492,17 +522,14 @@ const OrderModal = ({
                   </Box>
                 )}
                 <Box flex="1" p={{ base: 3, md: 4 }} bg={panelBg} minH={{ base: '240px', lg: 0 }} display="flex" flexDirection="column">
-                  {!order && isTakeaway && editable && (
-                    <Input
-                      size="sm"
-                      mb={3}
-                      bg={inputBg}
-                      placeholder="Customer name (optional)"
-                      aria-label="Customer name"
-                      value={customerName}
-                      maxLength={100}
-                      onChange={(e) => setCustomerName(e.target.value)}
-                    />
+                  {!order && offPremises && editable && (
+                    <Box mb={3}>
+                      <GuestFields guest={guest} onChange={setGuest} isDelivery={isDelivery} isDisabled={submitting}
+                        errors={showGuestErrors ? guestErrors(guest, isDelivery) : {}} />
+                    </Box>
+                  )}
+                  {order && offPremises && IS_DESKOPOS && (
+                    <GuestDetails key={order.id} order={order} isDelivery={isDelivery} canEdit={isActiveOrder(order)} onOrderUpdated={handleOrderChanged} />
                   )}
                   <Box flex={1} minH={0}>
                     <CurrentOrderSummary
@@ -697,6 +724,18 @@ const OrderModal = ({
         />
       )}
 
+      <VoidItemDialog
+        item={voiding?.item}
+        quantity={voiding?.quantity || 1}
+        inKitchen={!!voiding && reachedKitchen(order, voiding.item)}
+        onClose={() => setVoiding(null)}
+        onConfirm={({ quantity, reason, printTicket }) => {
+          const { item } = voiding;
+          setVoiding(null);
+          changeItem(item, item.quantity - quantity, { reason, printTicket });
+        }}
+      />
+
       {settleOpen && order && (
         <SettlePaymentModal
           isOpen
@@ -725,11 +764,6 @@ const OrderModal = ({
             <AlertDialogHeader fontSize="lg" fontWeight="700">Remove item?</AlertDialogHeader>
             <AlertDialogBody>
               Remove <strong>{pendingRemoval?.menu_item_name}</strong> (×{pendingRemoval?.quantity}) from this order?
-              {pendingRemoval?.status && pendingRemoval.status !== 'pending' && (
-                <Text mt={2} color="orange.600" fontSize="sm">
-                  The kitchen has already marked this item as {pendingRemoval.status}.
-                </Text>
-              )}
             </AlertDialogBody>
             <AlertDialogFooter>
               <Button ref={cancelRemovalRef} onClick={() => setPendingRemoval(null)}>Keep item</Button>

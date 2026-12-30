@@ -6,6 +6,7 @@ import {
   HStack,
   Modal,
   ModalBody,
+  ModalCloseButton,
   ModalContent,
   ModalFooter,
   ModalHeader,
@@ -67,6 +68,12 @@ const beep = () => {
   }
 };
 
+/** Which of these items are still on the order and not in the kitchen */
+const waiting = (order, items) => {
+  const ids = new Set(items.map((i) => i.id));
+  return (order.items || []).filter((i) => ids.has(i.id) && i.status !== 'cancelled' && i.kot_number == null);
+};
+
 const tableText = (order) => (order.table_number ? `Table ${order.table_number}` : `Order ${order.order_number}`);
 
 /**
@@ -74,7 +81,8 @@ const tableText = (order) => (order.table_number ? `Table ${order.table_number}`
  *
  * Every device shows an alert. The device set to handle QR orders (Tables → QR ordering) also:
  *  - auto mode: prints the KOT for the new items and sends a pending order to the kitchen;
- *  - accept mode: asks the cashier to Accept (print KOT, send to kitchen) or Reject (remove the items).
+ *  - accept mode: asks the cashier to Accept (print KOT, send to kitchen), Reject (take the items off) or
+ *    decide Later: the items then wait on the table, where "Print KOT" accepts them.
  *
  * QR items are recognised by the order/item `source` the backend sets for QR orders; until the
  * backend sends it, nothing is detected (see docs/MISSING_APIS.md → QR table ordering).
@@ -84,6 +92,7 @@ const QrOrderWatcher = () => {
   const toast = useToast();
   const restaurant = state.selectedRestaurant;
   const [queue, setQueue] = useState([]); // accept mode: [{ order, items }]
+  const unprintedRef = useRef({ entry: null, tickets: null });
   const [busy, setBusy] = useState(false);
   const handledRef = useRef(new Set());
   const firstRunRef = useRef(true);
@@ -101,13 +110,22 @@ const QrOrderWatcher = () => {
     if (restaurant) saveHandled(restaurant.id, handledRef.current);
   }, [restaurant]);
 
-  const sendToKitchen = useCallback(async (order, items) => {
+  /**
+   * `unprinted` (accept mode) keeps the tickets of items already sent when the printer fails, so
+   * pressing Accept again prints them instead of sending twice.
+   */
+  const sendToKitchen = useCallback(async (order, items, unprinted = { tickets: null }) => {
     if (IS_DESKOPOS) {
-      // The service numbers the KOT and sends a pending order to the kitchen in one step
-      // (one KOT per table when the table is merged into another table's bill)
-      const kot = await orderService.sendKot(order.id);
-      const tickets = buildKOTTickets(order, kot?.items?.length ? kot.items : items, kot?.kots?.length > 1 ? null : kot?.kot_number);
-      for (const kotData of tickets) await PrintService.printKOT(kotData);
+      if (!unprinted.tickets) {
+        // The service numbers the KOT and sends a pending order to the kitchen in one step
+        // (one KOT per table when the table is merged into another table's bill)
+        const kot = await orderService.sendKot(order.id);
+        unprinted.tickets = buildKOTTickets(order, kot?.items?.length ? kot.items : items, kot?.kots?.length > 1 ? null : kot?.kot_number);
+      }
+      while (unprinted.tickets.length) {
+        await PrintService.printKOT(unprinted.tickets[0]);
+        unprinted.tickets.shift();
+      }
       return;
     }
     await PrintService.printKOT(buildKOTData(order, items));
@@ -171,16 +189,32 @@ const QrOrderWatcher = () => {
   }, [restaurant, check]);
 
   const current = queue[0];
+  /** Tickets of this QR order that are sent but not printed yet: { tickets: null } before sending */
+  const unprintedOf = (entry) => {
+    if (unprintedRef.current.entry !== entry) unprintedRef.current = { entry, tickets: null };
+    return unprintedRef.current;
+  };
 
   const accept = async () => {
     setBusy(true);
     try {
       const fresh = await orderService.getOrder(current.order.id).catch(() => current.order);
-      await sendToKitchen(fresh, current.items);
+      if (IS_DESKOPOS && !unprintedOf(current).tickets && !waiting(fresh, current.items).length) {
+        toast({ title: `Already handled · ${tableText(fresh)}`, description: 'These items are in the kitchen or were taken off.', status: 'info', duration: 5000 });
+        setQueue((q) => q.slice(1));
+        return;
+      }
+      await sendToKitchen(fresh, current.items, unprintedOf(current));
       toast({ title: `Accepted · ${tableText(fresh)}`, description: 'KOT printed and sent to the kitchen.', status: 'success', duration: 4000 });
       setQueue((q) => q.slice(1));
     } catch (error) {
-      toast({ title: 'KOT not printed', description: error.message, status: 'error', duration: 6000, isClosable: true });
+      toast({
+        title: 'KOT not printed',
+        description: unprintedOf(current).tickets ? `${error.message || 'Printer error'}. The order is in the kitchen; press Accept again to print.` : error.message,
+        status: 'error',
+        duration: 6000,
+        isClosable: true,
+      });
     } finally {
       setBusy(false);
     }
@@ -189,14 +223,13 @@ const QrOrderWatcher = () => {
   const reject = async () => {
     setBusy(true);
     try {
-      const fresh = await orderService.getOrder(current.order.id);
-      const others = (fresh.items || []).filter((i) => i.status !== 'cancelled' && !current.items.some((q) => q.id === i.id));
-      if (!others.length && fresh.status === KITCHEN_PENDING_STATUS) {
-        await orderService.cancelOrder(fresh.id, 'Rejected QR order');
-      } else {
-        for (const item of current.items) await orderService.removeItemFromOrder(fresh.id, item.id);
-      }
-      toast({ title: `Rejected · ${tableText(fresh)}`, status: 'info', duration: 4000 });
+      const fresh = await orderService.rejectQrItems(current.order.id, current.items.map((i) => i.id));
+      toast({
+        title: `Rejected · ${tableText(current.order)}`,
+        description: fresh.status === 'cancelled' ? 'Nothing else was ordered, so the order is closed.' : 'The other items on the bill stay.',
+        status: 'info',
+        duration: 5000,
+      });
       setQueue((q) => q.slice(1));
       if (loadTables && restaurant) loadTables(restaurant.id);
     } catch (error) {
@@ -206,14 +239,30 @@ const QrOrderWatcher = () => {
     }
   };
 
+  /** Close the window without deciding: nothing is sent or removed */
+  const later = () => {
+    if (busy) return;
+    toast({
+      title: `Waiting · ${tableText(current.order)}`,
+      description: unprintedOf(current).tickets
+        ? 'The items are in the kitchen, but the KOT is not printed. Print it from the order.'
+        : 'The items are not in the kitchen yet. Open the order and choose "Print KOT" to accept them.',
+      status: 'warning',
+      duration: 8000,
+      isClosable: true,
+    });
+    setQueue((q) => q.slice(1));
+  };
+
   if (!current) return null;
   return (
-    <Modal isOpen onClose={() => {}} closeOnOverlayClick={false} closeOnEsc={false} isCentered size="md">
+    <Modal isOpen onClose={later} closeOnOverlayClick={false} isCentered size="md">
       <ModalOverlay />
       <ModalContent borderRadius="16px" mx={4}>
         <ModalHeader>
           <HStack><Text>New QR order · {tableText(current.order)}</Text>{queue.length > 1 && <Badge colorScheme="orange">{queue.length} waiting</Badge>}</HStack>
         </ModalHeader>
+        <ModalCloseButton isDisabled={busy} aria-label="Decide later" />
         <ModalBody>
           <VStack align="stretch" spacing={2}>
             {current.items.map((i) => (
@@ -226,6 +275,7 @@ const QrOrderWatcher = () => {
           </VStack>
         </ModalBody>
         <ModalFooter gap={2}>
+          <Button variant="ghost" onClick={later} isDisabled={busy}>Later</Button>
           <Button variant="outline" colorScheme="red" onClick={reject} isDisabled={busy}>Reject</Button>
           <Button colorScheme="green" onClick={accept} isLoading={busy} loadingText="Printing">Accept &amp; print KOT</Button>
         </ModalFooter>

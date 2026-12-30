@@ -33,7 +33,7 @@ import {
   CheckCircle,
   HandHeart,
 } from 'lucide-react';
-import ApiClient from '../../services/ApiClient';
+import outstandingService, { COLLECTED_LIMIT, matchesOutstanding } from '../../services/OutstandingService';
 import OutstandingOrderCard from './OutstandingOrderCard';
 import OutstandingOrderModal from './OutstandingOrderModal';
 import QuickPaymentModal from './QuickPaymentModal';
@@ -66,14 +66,9 @@ const OutstandingOrdersDashboard = () => {
     setLoading(true);
     try {
       // Load stats and outstanding orders in parallel
-      const [statsResponse, ordersResponse] = await Promise.all([
-        ApiClient.get('/api/pos/api/outstanding-orders/dashboard_stats/'),
-        ApiClient.get('/api/pos/api/outstanding-orders/')
-      ]);
-
-      setStats(statsResponse.data);
-      setOutstandingOrders(ordersResponse.data.results || ordersResponse.data || []);
-      
+      const [nextStats, orders] = await Promise.all([outstandingService.stats(), outstandingService.list()]);
+      setStats(nextStats);
+      setOutstandingOrders(orders);
     } catch (error) {
       console.error('Failed to load outstanding orders:', error);
       toast({
@@ -114,15 +109,7 @@ const OutstandingOrdersDashboard = () => {
     }
 
     // Search filter
-    if (searchQuery.trim()) {
-      const query = searchQuery.toLowerCase();
-      filtered = filtered.filter(order =>
-        order.customer_name.toLowerCase().includes(query) ||
-        order.order_number.toLowerCase().includes(query) ||
-        order.customer_phone.toLowerCase().includes(query) ||
-        order.room_number.toLowerCase().includes(query)
-      );
-    }
+    filtered = filtered.filter((order) => matchesOutstanding(order, searchQuery));
 
     // Status filter
     if (statusFilter !== 'all') {
@@ -446,6 +433,10 @@ const OutstandingOrdersDashboard = () => {
               Collected ({outstandingOrders.filter(o => o.is_resolved).length})
             </Tab>
           </TabList>
+
+          {outstandingOrders.filter((o) => o.is_resolved).length >= COLLECTED_LIMIT && activeTab === 4 && (
+            <Text fontSize="sm" color="gray.500" mt={3}>The latest {COLLECTED_LIMIT} collected bills. Older ones are in History.</Text>
+          )}
 
           <TabPanels mt={6}>
             <TabPanel px={0} py={0}>

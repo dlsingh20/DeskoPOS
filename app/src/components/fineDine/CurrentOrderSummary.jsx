@@ -14,6 +14,7 @@ import {
 } from '@chakra-ui/react';
 import { Plus, Minus, Trash2 } from 'lucide-react';
 import DiscountLine from '../discount/DiscountLine';
+import ChargeLines from '../charges/ChargeLines';
 
 const ITEM_STATUS_COLORS = {
   preparing: 'orange',
@@ -196,12 +197,15 @@ const CurrentOrderSummary = ({
                 isDisabled={draft.length > 0}
                 disabledReason="Add the new items first"
               />
-              {num(order.service_charge) > 0 && (
-                <TotalRow label="Service charge" value={formatPrice(order.service_charge)} muted={mutedColor} />
-              )}
-              {num(order.tax_amount) > 0 && (
-                <TotalRow label="Taxes" value={formatPrice(order.tax_amount)} muted={mutedColor} />
-              )}
+              <ChargeLines
+                order={order}
+                formatPrice={formatPrice}
+                canEdit={canDiscount}
+                onOrderUpdated={onOrderUpdated}
+                mutedColor={mutedColor}
+                isDisabled={draft.length > 0}
+                disabledReason="Add the new items first"
+              />
               <TotalRow label="Total" value={formatPrice(order.total_amount || 0)} bold />
               {draft.length > 0 && (
                 <Tooltip label="Taxes and charges are recalculated by the server when the items are added" fontSize="xs">
@@ -215,7 +219,7 @@ const CurrentOrderSummary = ({
             <>
               <TotalRow label="Subtotal" value={formatPrice(draftSubtotal)} bold />
               <Text fontSize="xs" color={mutedColor} textAlign="right">
-                Taxes, service charge and discounts are applied when the order is placed.
+                Taxes and charges are added when the order is placed.
               </Text>
             </>
           )}

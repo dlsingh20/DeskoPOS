@@ -177,14 +177,14 @@ describe('reports', () => {
   test('cancellations include cancelled bills, cancelled items and approved voids', () => {
     const r = run('cancellations');
     expect(r.rows.map((x) => x.kind).sort()).toEqual(['Bill cancelled', 'Item cancelled', 'Item cancelled', 'Void approved']);
-    expect(r.rows.find((x) => x.kind === 'Void approved').by).toBe('Manager B');
+    expect(r.rows.find((x) => x.kind === 'Void approved').approvedBy).toBe('Manager B');
   });
 
   test('tax splits into the configured components and adds up', () => {
     const r = run('tax');
     const day1 = r.rows.find((x) => x.date === '2026-10-01');
     expect(day1).toMatchObject({ tax: 150, tax_CGST: 75, tax_SGST: 75, taxable: 3050 - 150 });
-    expect(r.columns.map((c) => c.label)).toEqual(['Date', 'Bills', 'Taxable value', 'CGST', 'SGST', 'Total tax', 'Bill total']);
+    expect(r.columns.map((c) => c.label)).toEqual(['Date', 'Bills', 'Value before tax', 'CGST', 'SGST', 'Total tax', 'Bill total']);
   });
 
   test('staff report with tips by waiter', () => {

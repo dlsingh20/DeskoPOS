@@ -216,6 +216,66 @@ class OrderService {
   }
 
   /**
+   * DeskoPOS: guest name, phone and delivery address of an open order
+   * @param {Object} guest - any of { customer_name, customer_phone, delivery_address }
+   */
+  async updateGuestDetails(orderId, guest) {
+    try {
+      const response = await ApiClient.patch(`${this.baseURL}/orders/${orderId}/`, guest);
+      return response.data;
+    } catch (error) {
+      console.error('Error saving guest details:', error);
+      throw this._handleError(error);
+    }
+  }
+
+  /**
+   * DeskoPOS: take the service charge off this bill, or put it back
+   * @param {boolean} on - false removes it
+   * @returns {Promise<Object>} Updated order
+   */
+  async setServiceCharge(orderId, on) {
+    try {
+      const url = `${this.baseURL}/orders/${orderId}/service_charge/`;
+      const response = on ? await ApiClient.post(url, {}) : await ApiClient.delete(url);
+      return response.data;
+    } catch (error) {
+      console.error('Error changing the service charge:', error);
+      throw this._handleError(error);
+    }
+  }
+
+  /**
+   * DeskoPOS: change the packing or delivery charge of an open bill
+   * @param {Object} charges - { packing_charge?, delivery_charge? }
+   * @returns {Promise<Object>} Updated order
+   */
+  async updateCharges(orderId, charges) {
+    try {
+      const response = await ApiClient.patch(`${this.baseURL}/orders/${orderId}/charges/`, charges);
+      return response.data;
+    } catch (error) {
+      console.error('Error changing the charges:', error);
+      throw this._handleError(error);
+    }
+  }
+
+  /**
+   * DeskoPOS: turn down items a guest ordered by QR code before they go to the kitchen. No manager
+   * is needed. An order with nothing else on it is cancelled.
+   * @returns {Promise<Object>} Updated order
+   */
+  async rejectQrItems(orderId, itemIds) {
+    try {
+      const response = await ApiClient.post(`${this.baseURL}/orders/${orderId}/reject_qr/`, { item_ids: itemIds });
+      return response.data;
+    } catch (error) {
+      console.error('Error rejecting QR items:', error);
+      throw this._handleError(error);
+    }
+  }
+
+  /**
    * Update order status
    * @param {number} orderId - Order ID
    * @param {string} status - New status

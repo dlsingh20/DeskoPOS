@@ -24,6 +24,8 @@ import {
 } from '@chakra-ui/react';
 import { Printer, X } from 'lucide-react';
 import PrintService from '../../services/PrintService';
+import printSettingsService from '../../services/PrintSettingsService';
+import { buildOrderTaxLines, taxLabel } from '../../utils/orderTaxes';
 
 /**
  * PrintPreview Component
@@ -42,8 +44,10 @@ const PrintPreview = ({ isOpen, onClose, order, type = 'invoice' }) => {
     table_number,
     items = [],
     subtotal,
-    tax_amount,
     service_charge,
+    packing_charge,
+    delivery_charge,
+    round_off,
     total_amount,
     created_at,
     restaurant_name,
@@ -127,18 +131,18 @@ const PrintPreview = ({ isOpen, onClose, order, type = 'invoice' }) => {
           <Text>Subtotal:</Text>
           <Text>{formatPrice(subtotal)}</Text>
         </HStack>
-        {tax_amount > 0 && (
-          <HStack justify="space-between" fontSize="sm">
-            <Text>Tax:</Text>
-            <Text>{formatPrice(tax_amount)}</Text>
+        {[
+          ['Packing charge', packing_charge],
+          ['Delivery charge', delivery_charge],
+          ['Service charge', service_charge],
+          ...buildOrderTaxLines(order, printSettingsService.get(order.restaurant).tax).map((t) => [taxLabel(t, formatPrice), t.amount]),
+          ['Round off', round_off],
+        ].filter(([, value]) => Math.abs(parseFloat(value) || 0) >= 0.005).map(([label, value]) => (
+          <HStack key={label} justify="space-between" fontSize="sm">
+            <Text>{label}:</Text>
+            <Text>{formatPrice(value)}</Text>
           </HStack>
-        )}
-        {service_charge > 0 && (
-          <HStack justify="space-between" fontSize="sm">
-            <Text>Service Charge:</Text>
-            <Text>{formatPrice(service_charge)}</Text>
-          </HStack>
-        )}
+        ))}
         <Divider />
         <HStack justify="space-between" fontWeight="bold">
           <Text>Total:</Text>

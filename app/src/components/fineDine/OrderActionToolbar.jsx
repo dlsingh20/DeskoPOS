@@ -13,7 +13,7 @@ import {
 import { Merge, ArrowLeftRight, Radio, Plus, RefreshCw, SquareSplitHorizontal, X } from 'lucide-react';
 
 /** Part of a button label that phones leave out ("Merge Table" -> "Merge") */
-const Short = ({ children }) => <Box as="span" display={{ base: 'none', sm: 'inline' }}>{children}</Box>;
+const Short = ({ children }) => <Box as="span" display={{ base: 'none', sm: 'inline' }} whiteSpace="pre">{children}</Box>;
 
 /**
  * Action bar under the top navigation: Merge Table, Split Table, Move Items, Live Orders,

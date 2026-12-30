@@ -39,9 +39,12 @@ import orderService from '../../services/OrderService';
 import staffService from '../../services/StaffService';
 import settlementService, { SETTLEMENT_METHODS, TIP_METHODS, AmountChangedError, newIdempotencyKey } from '../../services/SettlementService';
 import { getRemainingAmount, calculatePaidAmount } from '../../utils/orderUtils';
-import { getShortOrderNumber } from '../../utils/fineDineUtils';
+import { getOrderPlace, getShortOrderNumber } from '../../utils/fineDineUtils';
+import { newRow, toPayments, validateSplit } from '../../utils/splitPayment';
 import GuestSelector from './GuestSelector';
 import DiscountLine from '../discount/DiscountLine';
+import ChargeLines from '../charges/ChargeLines';
+import SplitPayment from './SplitPayment';
 import PrintService from '../../services/PrintService';
 import printSettingsService from '../../services/PrintSettingsService';
 import { getDiscountInfo } from '../../services/DiscountService';
@@ -60,6 +63,8 @@ const parseAmount = (value) => {
 };
 
 const round2 = (n) => Math.round(n * 100) / 100;
+
+const NO_SPLIT = { rows: [], total: null };
 
 // A full card number must never be stored as a reference
 const looksLikeCardNumber = (value) => /^\d{13,19}$/.test(value.replace(/[\s-]/g, ''));
@@ -103,6 +108,7 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
   const [reference, setReference] = useState('');
   const [cardType, setCardType] = useState('credit');
   const [confirmed, setConfirmed] = useState(false);
+  const [splitRows, setSplitRows] = useState(null); // the bill paid in parts, or null
   const [guest, setGuest] = useState(null);
   const [guestSelectorOpen, setGuestSelectorOpen] = useState(false);
   const [customerName, setCustomerName] = useState('');
@@ -141,6 +147,7 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
     setReference('');
     setCardType('credit');
     setConfirmed(false);
+    setSplitRows(null);
     setGuest(null);
     setTipAmount('');
     setTipMethodKey('');
@@ -184,9 +191,10 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
   const tipValue = tip > 0 ? round2(tip) : 0;
   const tipMethod = TIP_METHODS.find((m) => m.key === tipMethodKey);
   const cashTip = methodKey === 'cash' && tipMethodKey === 'cash' ? tipValue : 0;
+  const splitCashTip = tipMethodKey === 'cash' ? tipValue : 0;
 
   const received = parseAmount(cashReceived);
-  const cashChange = methodKey === 'cash' && received !== null && !Number.isNaN(received)
+  const cashChange = !splitRows && methodKey === 'cash' && received !== null && !Number.isNaN(received)
     ? round2(received - amountDue - cashTip)
     : null;
 
@@ -195,19 +203,29 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
 
   const discountStale = order ? getDiscountInfo(order).stale : false;
 
+  const splitting = !!splitRows && amountDue > 0;
+  const splitMessages = useMemo(
+    () => (splitting ? validateSplit(splitRows, amountDue, TIP_METHODS, { formatPrice, cashTip: splitCashTip }) : NO_SPLIT),
+    [splitting, splitRows, amountDue, formatPrice, splitCashTip]
+  );
+  const splitNeedsCheck = splitting && splitRows.some((r) => r.methodKey !== 'cash');
+
   // ---- Validation ------------------------------------------------------------
 
   const errors = useMemo(() => {
     const e = {};
     if (!method) e.method = 'Choose a payment method.';
-    if (methodKey === 'cash' && amountDue > 0) {
+    if (splitting) {
+      if (splitMessages.total || splitMessages.rows.some((row) => Object.keys(row).length)) e.split = splitMessages.total || 'Check the payments.';
+      if (splitNeedsCheck && !confirmed) e.confirmed = 'Confirm the payments were received.';
+    } else if (methodKey === 'cash' && amountDue > 0) {
       if (received === null) e.cash = 'Enter the cash received.';
       else if (Number.isNaN(received) || received < 0) e.cash = 'Enter a valid amount.';
       else if (cashChange < 0) {
         e.cash = `${formatPrice(-cashChange)} short${cashTip ? ' (bill + cash tip)' : ''}.`;
       }
     }
-    if (method?.needsReference && amountDue > 0) {
+    if (!splitting && method?.needsReference && amountDue > 0) {
       const ref = reference.trim();
       if (ref.length < 4) e.reference = 'Enter the transaction / approval reference (at least 4 characters).';
       else if (methodKey === 'card' && looksLikeCardNumber(ref)) e.reference = 'Do not enter the card number. Use the approval code from the terminal slip.';
@@ -230,20 +248,22 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
     }
     if (discountStale) e.discount = 'Re-apply or keep the discount before settling.';
     return e;
-  }, [discountStale, method, methodKey, amountDue, received, cashChange, cashTip, reference, confirmed, guest, customerName, customerPhone, tipAmount, tip, tipMethodKey, tipWaiterId, staff.length, formatPrice]);
+  }, [discountStale, splitting, splitMessages, splitNeedsCheck, method, methodKey, amountDue, received, cashChange, cashTip, reference, confirmed, guest, customerName, customerPhone, tipAmount, tip, tipMethodKey, tipWaiterId, staff.length, formatPrice]);
 
   const isValid = Object.keys(errors).length === 0;
   const shown = (key) => (showErrors || key === 'cash' ? errors[key] : null);
 
-  const isDirty = cashReceived !== '' || reference !== '' || tipAmount !== '' || !!guest || methodKey !== 'cash';
+  const isDirty = cashReceived !== '' || reference !== '' || tipAmount !== '' || !!guest || methodKey !== 'cash' || !!splitRows;
 
   // ---- Notes for the audit trail -----------------------------------------------
 
   const buildNotes = () => {
     const parts = [];
-    if (method?.channel) parts.push(`Paid via ${method.channel}`);
-    if (methodKey === 'card') parts.push(`${cardType === 'debit' ? 'Debit' : 'Credit'} card`);
-    if (methodKey === 'cash' && received !== null) {
+    if (splitting) {
+      parts.push(`Paid in parts: ${toPayments(splitRows, amountDue, TIP_METHODS).map((p) => `${p.method.label} ${p.amount.toFixed(2)}`).join(', ')}`);
+    } else if (method?.channel) parts.push(`Paid via ${method.channel}`);
+    if (!splitting && methodKey === 'card') parts.push(`${cardType === 'debit' ? 'Debit' : 'Credit'} card`);
+    if (!splitting && methodKey === 'cash' && received !== null) {
       parts.push(`Cash received ${received.toFixed(2)}, change returned ${Math.max(0, cashChange).toFixed(2)}`);
     }
     if (methodKey === 'guest_visit' && guest) parts.push(`Guest Visit: ${guest.guest_name}, Room ${guest.room_number}`);
@@ -311,17 +331,21 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
         customer: { name: customerName, phone: customerPhone },
         notes: [buildNotes(), approvalNote].filter(Boolean).join(' | '),
         tip: tipValue > 0 ? { amount: tipValue, method: tipMethod?.backendMethod || tipMethodKey, staffId: tipWaiterId || null } : null,
-        cash: methodKey === 'cash' && received !== null && !Number.isNaN(received) ? { received, change: Math.max(0, cashChange || 0) } : null,
+        parts: splitting ? toPayments(splitRows, amountDue, TIP_METHODS, splitCashTip) : null,
+        cash: !splitting && methodKey === 'cash' && received !== null && !Number.isNaN(received) ? { received, change: Math.max(0, cashChange || 0) } : null,
         approvalId: approval?.approvalId || null,
         idempotencyKey: idempotencyKeyRef.current,
         cashRegisterId: cashShift?.id ?? null,
       });
 
+      const change = splitting
+        ? toPayments(splitRows, amountDue, TIP_METHODS, splitCashTip).reduce((sum, p) => round2(sum + (p.cash?.change || 0)), 0)
+        : cashChange;
       const label = order.table_number ? `Table ${order.table_number}` : getShortOrderNumber(order);
       const title = methodKey === 'credit_pay' ? 'Moved to Credit Pay' : result.alreadySettled ? 'Order already settled' : 'Payment complete';
       const description = methodKey === 'credit_pay'
         ? `${label}: ${formatPrice(amountDue)} recorded as outstanding.`
-        : `${label} settled${cashChange > 0 ? `. Return ${formatPrice(cashChange)} to the customer` : ''}${tipValue > 0 ? `. Tip ${formatPrice(tipValue)} recorded` : ''}.`;
+        : `${label} settled${change > 0 ? `. Return ${formatPrice(change)} to the customer` : ''}${tipValue > 0 ? `. Tip ${formatPrice(tipValue)} recorded` : ''}.`;
       const settledOrderId = order.id;
       const printReceipt = () => PrintService.printBillById(settledOrderId).catch((error) => toast({
         title: 'Receipt print failed', description: error.message || 'The printer did not respond.', status: 'error', duration: 6000, isClosable: true,
@@ -358,6 +382,8 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
       if (error instanceof AmountChangedError) {
         if (error.order) setOrder(error.order);
         setCashReceived('');
+        // The parts were for the old amount
+        setSplitRows((rows) => rows && rows.map((r) => ({ ...r, amount: '', received: '' })));
         // A new amount is a new settlement
         idempotencyKeyRef.current = newIdempotencyKey();
         setSubmitError(`${error.message} New amount due: ${formatPrice(error.amountDue)}.`);
@@ -389,9 +415,24 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
     if (key === 'cash') setTimeout(() => cashInputRef.current?.focus(), 50);
   };
 
+  /** One bill, several payments: starts with cash and UPI */
+  const toggleSplit = () => {
+    setShowErrors(false);
+    setSubmitError(null);
+    setConfirmed(false);
+    if (splitRows) {
+      setSplitRows(null);
+      return;
+    }
+    const first = method?.kind === 'payment' ? methodKey : 'cash';
+    setMethodKey('cash');
+    setCashReceived('');
+    setReference('');
+    setSplitRows([newRow(first), newRow(first === 'cash' ? 'upi' : 'cash')]);
+  };
+
   // ---- Render ----------------------------------------------------------------
 
-  const isTakeaway = order && order.type !== 'dine_in';
   const settleLabel = paymentSaved ? 'Retry closing order' : methodKey === 'credit_pay' ? 'Move to Credit Pay' : 'Settle & Close Order';
 
   return (
@@ -419,7 +460,7 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
             <Box>
               <Text fontSize="xl" fontWeight="800">Complete Payment</Text>
               <Text fontSize="sm" color={mutedColor}>
-                {isTakeaway ? 'Takeaway bill' : 'Table bill'}
+                {order?.type === 'dine_in' || !order ? 'Table bill' : `${getOrderPlace(order)} bill`}
                 {order && (
                   <Text as="span" fontWeight="600">
                     {' · '}{order.table_number ? `Table ${order.table_number} · ` : ''}Order {order.order_number}
@@ -452,8 +493,15 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
               <VStack align="stretch" spacing={3}>
                 {/* Payment method */}
                 <Box as="fieldset" aria-label="Select payment method">
-                  <SectionLabel>Select payment method</SectionLabel>
-                  <SimpleGrid columns={{ base: 3, sm: 4 }} spacing={2} role="radiogroup">
+                  <Flex justify="space-between" align="baseline">
+                    <SectionLabel>{splitting ? 'Payments for this bill' : 'Select payment method'}</SectionLabel>
+                    {amountDue > 0 && (
+                      <Button size="xs" variant="link" colorScheme="blue" onClick={toggleSplit} isDisabled={submitting || paymentSaved}>
+                        {splitting ? 'One payment instead' : 'Split payment'}
+                      </Button>
+                    )}
+                  </Flex>
+                  {!splitting && <SimpleGrid columns={{ base: 3, sm: 4 }} spacing={2} role="radiogroup">
                     {SETTLEMENT_METHODS.map((m) => {
                       const selected = m.key === methodKey;
                       return (
@@ -478,7 +526,7 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
                         </Button>
                       );
                     })}
-                  </SimpleGrid>
+                  </SimpleGrid>}
                 </Box>
 
                 {/* Method details */}
@@ -487,6 +535,19 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
                     <AlertIcon />
                     This bill is already fully paid. Settle to close the order.
                   </Alert>
+                ) : splitting ? (
+                  <>
+                    <SplitPayment rows={splitRows} onChange={setSplitRows} amountDue={amountDue} cashTip={splitCashTip} methods={TIP_METHODS}
+                      messages={splitMessages} showErrors={showErrors} formatPrice={formatPrice} currency={currency} isDisabled={submitting || paymentSaved} />
+                    {splitNeedsCheck && (
+                      <FormControl isInvalid={!!shown('confirmed')}>
+                        <Checkbox isChecked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} colorScheme="green">
+                          <Text fontSize="sm">The card and UPI payments were received</Text>
+                        </Checkbox>
+                        <FormErrorMessage>{errors.confirmed}</FormErrorMessage>
+                      </FormControl>
+                    )}
+                  </>
                 ) : methodKey === 'cash' ? (
                   <Box>
                     <SimpleGrid columns={2} spacing={3}>
@@ -724,13 +785,19 @@ const SettlePaymentModal = ({ isOpen, onClose, orderId, onSettled }) => {
                       isDisabled={submitting || paymentSaved}
                       disabledReason="The payment is already saved"
                     />
-                    {parseFloat(order.service_charge) > 0 && <Row label="Service charge" value={formatPrice(order.service_charge)} />}
-                    {parseFloat(order.tax_amount) > 0 && <Row label="Taxes" value={formatPrice(order.tax_amount)} />}
+                    <ChargeLines
+                      order={order}
+                      formatPrice={formatPrice}
+                      canEdit={!['completed', 'outstanding', 'cancelled', 'refunded'].includes(order.status)}
+                      onOrderUpdated={(updated) => { setOrder(updated); setSubmitError(null); }}
+                      isDisabled={submitting || paymentSaved}
+                      disabledReason="The payment is already saved"
+                    />
                     <Row label="Grand total" value={formatPrice(grandTotal)} strong />
                     {alreadyPaid > 0 && <Row label="Already paid" value={`− ${formatPrice(alreadyPaid)}`} />}
                     <Row label="Amount due" value={formatPrice(amountDue)} strong />
                     <Divider my={1} />
-                    {methodKey === 'cash' && received !== null && !Number.isNaN(received) && (
+                    {!splitting && methodKey === 'cash' && received !== null && !Number.isNaN(received) && (
                       <>
                         <Row label="Cash received" value={formatPrice(received)} />
                         <Row label="Change to return" value={formatPrice(Math.max(0, cashChange || 0))} color="green.600" />
