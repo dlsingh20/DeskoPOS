@@ -94,7 +94,8 @@ def test_cashier_settles_cash_on_the_open_counter(staff):
     assert r.status_code == 200, r.data
     fy = fiscal_year(timezone.localdate(), 4)
     assert r.data['order']['status'] == 'completed' and r.data['order']['amount_due'] == '0.00'
-    assert r.data['order']['invoice_number'] == f'MAIN/{fy}/000001'
+    # MAIN/26-27/000001 would be 17 characters; India allows 16
+    assert r.data['order']['invoice_number'] == f"MAIN/{fy.replace('-', '')}/000001"
     assert r.data['payments'][0]['change_returned'] == '75.00' and r.data['payments'][0]['cash_register'] == shift['id']
     assert r.data['table'] == {'id': table['id'], 'status': 'available'}
     assert table_status(api, table) == 'available'
@@ -250,7 +251,7 @@ def test_manager_refunds_cash_from_their_counter(staff):
         'refunds': [{'payment_id': cash_payment, 'amount': '500.00'}], 'reason': 'food_quality',
         'note': 'Dal was cold'}, format='json')
     assert r.status_code == 200, r.data
-    assert r.data['refunded_total'] == '500.00' and r.data['refund']['credit_note_number'].startswith('CN/MAIN/')
+    assert r.data['refunded_total'] == '500.00' and r.data['refund']['credit_note_number'].startswith('CNMAIN/')
     assert r.data['payments'][0]['status'] == 'partially_refunded' and r.data['status'] == 'completed'
     # The cash left the manager's drawer, not the cashier's
     assert manager.get(f"{ACC}/cash-register/{mgr_shift['id']}/").data['totals']['expected_cash'] == '500.00'

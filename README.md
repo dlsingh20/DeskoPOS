@@ -11,6 +11,7 @@ Everything for DeskoPOS, the independent POS for restaurants and cafes: the serv
 - Sign-in on one page for every client: the login ID (unique across all clients) finds the client. Emailed code for Administrators and Managers with 24 h device trust, lockout after repeated wrong passwords, rotating refresh tokens, sign-out, and sign-out everywhere when a client is deactivated.
 - Users & roles (Administrator, Manager, Cashier, Waiter, per-user access changes, outlet access, last-Administrator protection, safe delete), manager approvals with PIN or password (single use, 5 minutes), audit log.
 
+
 **Phase 1 (parity), in progress:**
 
 - Done: restaurants (outlets, with the plan's outlet limit), client settings for the app (name, currency, time zone), tables (status, QR code secret), tax master, menus, categories (single rate or a tax list), menu items. Same paths and fields the POS app uses (`/api/pos/api/...`). Accounts on a temporary password can only set their own until they do.

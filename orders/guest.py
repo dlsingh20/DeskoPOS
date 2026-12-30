@@ -158,7 +158,7 @@ class GuestOrder(GuestTableView):
             order = Order.objects.create(
                 outlet=outlet, table=table, type='dine_in', source='qr', business_date=day,
                 order_number=new_order_number(outlet, day),
-                service_charge_rate=pricing.service_charge_rate(TenantSettings.objects.get(), 'dine_in'),
+                **pricing.order_charges(TenantSettings.objects.get(), 'dine_in'),
                 customer_name=data['name'], customer_phone=data['phone'])
             line_table = None
         else:

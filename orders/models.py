@@ -43,6 +43,7 @@ class Order(TenantModel, TimestampedModel):
     customer_phone = models.TextField(blank=True, default='')
     customer_email = models.TextField(blank=True, default='')
     room_number = models.TextField(blank=True, default='')
+    delivery_address = models.TextField(blank=True, default='', db_default='')
     notes = models.TextField(blank=True, default='')
     server = models.ForeignKey('accounts.User', on_delete=models.PROTECT, null=True, blank=True, related_name='+')
     created_by = models.ForeignKey('accounts.User', on_delete=models.PROTECT, null=True, related_name='+')
@@ -58,7 +59,14 @@ class Order(TenantModel, TimestampedModel):
                                              related_name='+')
     tax_amount = models.DecimalField(default=0, **MONEY)
     service_charge = models.DecimalField(default=0, **MONEY)
-    service_charge_rate = models.DecimalField(default=0, **RATE)  # from the client settings when the order opened
+    # Charges from the client settings when the order opened (pricing.order_charges)
+    service_charge_rate = models.DecimalField(default=0, **RATE)
+    service_charge_taxed = models.BooleanField(default=True, db_default=True)
+    # Set when the guest asked for the service charge to come off this bill
+    service_charge_removed_by = models.ForeignKey('accounts.User', on_delete=models.PROTECT, null=True, blank=True,
+                                                  related_name='+')
+    packing_charge = models.DecimalField(default=0, db_default=0, **MONEY)
+    delivery_charge = models.DecimalField(default=0, db_default=0, **MONEY)
     round_off = models.DecimalField(default=0, **MONEY)
     total_amount = models.DecimalField(default=0, **MONEY)
     amount_paid = models.DecimalField(default=0, **MONEY)
@@ -93,6 +101,11 @@ class Order(TenantModel, TimestampedModel):
     @property
     def amount_due(self):
         return max(self.total_amount - self.amount_paid, 0)
+
+    @property
+    def charged_service_rate(self):
+        """The service charge % on this bill now: 0 once it was taken off."""
+        return 0 if self.service_charge_removed_by_id else self.service_charge_rate
 
 
 class OrderTable(TenantModel):
@@ -165,6 +178,8 @@ class OrderItemTax(TenantModel):
     amount = models.DecimalField(null=True, blank=True, **MONEY)
     fixed_basis = models.CharField(max_length=10, null=True, blank=True)
     tax_amount = models.DecimalField(default=0, **MONEY)
+    # What the rate was charged on; empty for fixed taxes and on bills closed before it was kept
+    taxable_amount = models.DecimalField(null=True, blank=True, **MONEY)
 
     class Meta:
         db_table = app_table('order_item_taxes')
