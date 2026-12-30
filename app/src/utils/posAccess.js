@@ -33,6 +33,8 @@ export const PERMISSIONS = [
   { key: 'discount.unlimited', code: 'du', group: 'Billing', label: 'Discounts above the cashier limit', approvable: true },
   { key: 'payment.credit', code: 'cp', group: 'Billing', label: 'Credit Pay (bill to be paid later)', approvable: true },
   { key: 'order.void_items', code: 'vi', group: 'Orders', label: 'Reduce or remove items already sent to the kitchen', approvable: true },
+  { key: 'order.cancel', code: 'co', group: 'Orders', label: 'Cancel an order', approvable: true },
+  { key: 'cash.movement', code: 'cm', group: 'Billing', label: 'Cash in / cash out at the counter', approvable: true },
   { key: 'history.full', code: 'hf', group: 'History & reports', label: 'Full history (any date)', approvable: false },
   { key: 'history.export', code: 'hx', group: 'History & reports', label: 'Export history to Excel', approvable: false },
   { key: 'reports.view', code: 'rp', group: 'History & reports', label: 'Reports', approvable: false },

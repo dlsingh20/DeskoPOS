@@ -13,7 +13,7 @@
  */
 import { getDiscountInfo } from './discountUtils';
 import { getPaymentLabel } from './historyUtils';
-import { buildTaxLines } from './taxProfiles';
+import { buildOrderTaxLines, taxLabel } from './orderTaxes';
 
 const num = (value) => {
   const n = parseFloat(value);
@@ -100,10 +100,9 @@ export const buildBillModel = (order, {
   const subtotal = round2(num(order.subtotal));
   const discountInfo = getDiscountInfo(order);
   const service = round2(num(order.service_charge));
-  const tax = round2(num(order.tax_amount));
   const total = round2(num(order.total_amount));
 
-  const taxes = buildTaxLines(tax, settings?.tax);
+  const taxes = buildOrderTaxLines(order, settings?.tax);
   const taxId = (header.taxId || '').trim();
 
   const payments = (order.payments || [])
@@ -122,12 +121,17 @@ export const buildBillModel = (order, {
   // Cash received / change: payment fields, or the note older payments carry
   let cash = null;
   payments.forEach((p) => {
-    if (p.received !== null) {
-      cash = { received: p.received, change: p.change ?? 0 };
-      return;
-    }
-    const match = CASH_NOTE.exec(p.notes);
-    if (match) cash = { received: num(match[1]), change: num(match[2]) };
+    const match = p.received === null ? CASH_NOTE.exec(p.notes) : null;
+    if (p.received === null && !match) return;
+    const received = match ? num(match[1]) : p.received;
+    const change = match ? num(match[2]) : p.change ?? 0;
+    // Several cash payments add up; what is neither the bill nor change is a tip left in cash
+    const tip = round2((cash?.tip || 0) + Math.max(0, received - p.amount - change));
+    cash = {
+      received: round2((cash?.received || 0) + received),
+      change: round2((cash?.change || 0) + change),
+      ...(tip > 0 ? { tip } : {}),
+    };
   });
 
   let status = 'unpaid';
@@ -165,6 +169,7 @@ export const buildBillModel = (order, {
     customerName: order.customer_name || '',
     customerPhone: order.customer_phone || '',
     roomNumber: order.room_number || '',
+    deliveryAddress: order.delivery_address || '',
     lines,
     totalQty: lines.reduce((sum, l) => sum + l.qty, 0),
     itemsTotal: round2(lines.reduce((sum, l) => sum + l.amount, 0)),
@@ -172,8 +177,11 @@ export const buildBillModel = (order, {
     discount: discountInfo.amount > 0
       ? { amount: discountInfo.amount, label: discountInfo.type === 'percent' && discountInfo.percent ? `Disc (${discountInfo.percent}%)` : 'Disc' }
       : null,
+    packing: round2(num(order.packing_charge)),
+    delivery: round2(num(order.delivery_charge)),
     service,
     taxes,
+    roundOff: round2(num(order.round_off)),
     total,
     payments,
     paid,
@@ -197,6 +205,8 @@ export const buildKotModel = (kot, { serverName = '', timeZone, locale, copy = 1
   time: formatPrintDate(kot.timestamp || new Date(), timeZone, locale),
   serverName,
   isAddition: !!kot.isAddition,
+  cancelled: !!kot.cancelled,
+  reason: kot.reason || '',
   kotNumber: kot.kotNumber ?? kot.kot_number ?? null,
   kitchenNotes: kot.kitchenNotes || '',
   items: (kot.items || []).map((item) => ({
@@ -273,18 +283,23 @@ const billMetaRows = (m) => [
   (m.serverName || m.guests) && row(m.serverName ? `Server: ${m.serverName}` : '', m.guests ? `Guests: ${m.guests}` : ''),
   (m.customerName || m.customerPhone) && row(`Cust: ${[m.customerName, m.customerPhone].filter(Boolean).join(' ')}`, ''),
   m.roomNumber && row(`Room: ${m.roomNumber}`, ''),
+  m.deliveryAddress && `<div>Deliver to: ${escapeHtml(m.deliveryAddress).replace(/\n/g, '<br>')}</div>`,
 ].filter(Boolean).join('');
 
 const totalsRows = (m) => [
   row('Subtotal', m.fmt(m.subtotal)),
   m.discount && row(m.discount.label, `-${m.fmt(m.discount.amount)}`),
+  m.packing > 0 && row('Packing charge', m.fmt(m.packing)),
+  m.delivery > 0 && row('Delivery charge', m.fmt(m.delivery)),
   m.service > 0 && row('Service charge', m.fmt(m.service)),
-  ...m.taxes.map((t) => row(t.label, m.fmt(t.amount))),
+  ...m.taxes.map((t) => row(taxLabel(t, m.fmt), m.fmt(t.amount))),
+  Math.abs(m.roundOff) >= 0.005 && row('Round off', m.fmt(m.roundOff)),
 ].filter(Boolean).join('');
 
 const paymentRows = (m) => {
   const rows = m.payments.map((p) => row(p.label, m.fmt(p.amount)));
   if (m.cash) {
+    if (m.cash.tip > 0.005) rows.push(row('Tip', m.fmt(m.cash.tip)));
     rows.push(row('Cash received', m.fmt(m.cash.received)));
     rows.push(row('Change returned', m.fmt(m.cash.change)));
   }
@@ -358,6 +373,7 @@ const renderBillSheet = (m, sheetSize) => {
         ${m.serverName ? `<div><b>Server:</b> ${escapeHtml(m.serverName)}</div>` : ''}
         ${m.customerName || m.customerPhone ? `<div><b>Customer:</b> ${escapeHtml([m.customerName, m.customerPhone].filter(Boolean).join(', '))}</div>` : ''}
         ${m.roomNumber ? `<div><b>Room:</b> ${escapeHtml(m.roomNumber)}</div>` : ''}
+        ${m.deliveryAddress ? `<div><b>Deliver to:</b> ${escapeHtml(m.deliveryAddress).replace(/\n/g, '<br>')}</div>` : ''}
       </td>
     </tr></table>
     <table>
@@ -401,22 +417,30 @@ const kotBody = (m, format) => {
   const big = sheet ? '30px' : (format === 'thermal58' ? '18px' : '22px');
   const itemSize = sheet ? '22px' : (format === 'thermal58' ? '13px' : '15px');
   return `
-    <div class="c b" style="font-size:1.2em">KOT${m.kotNumber ? ` #${escapeHtml(m.kotNumber)}` : ''}${m.isAddition ? ' - NEW ITEMS' : ''}</div>
+    ${m.cancelled ? `<div class="c b" style="font-size:${big};border:2px solid #000;margin-bottom:4px">CANCELLED</div>` : ''}
+    <div class="c b" style="font-size:1.2em">KOT${m.kotNumber ? ` #${escapeHtml(m.kotNumber)}` : ''}${m.cancelled ? ' - DO NOT MAKE' : (m.isAddition ? ' - NEW ITEMS' : '')}</div>
     ${m.copies > 1 ? `<div class="c">Copy ${m.copy} of ${m.copies}</div>` : ''}
     <div class="rule"></div>
-    <div class="c b" style="font-size:${big}">${m.table ? `TABLE ${escapeHtml(m.table)}` : escapeHtml(m.orderType || 'ORDER').toUpperCase()}</div>
+    <div class="c b" style="font-size:${big}">${escapeHtml(kotPlace(m))}</div>
     <div class="rule"></div>
     ${row(`Order: ${m.orderNumber}`, m.table && m.orderType ? m.orderType : '')}
     ${row(m.time, '')}
     ${m.serverName ? row(`Server: ${m.serverName}`, '') : ''}
     <div class="rule2"></div>
     ${m.items.map((item) => `<div style="font-size:${itemSize};padding:3px 0" class="b">
-        <span style="display:inline-block;min-width:2.4em">${item.qty} x</span>${escapeHtml(item.name)}
+        <span style="display:inline-block;min-width:2.4em">${m.cancelled ? '-' : ''}${item.qty} x</span>${m.cancelled ? `<s>${escapeHtml(item.name)}</s>` : escapeHtml(item.name)}
       </div>
       ${item.note ? `<div style="margin:0 0 3px 2.4em;padding:1px 4px;border:1px solid #000;display:inline-block">${escapeHtml(item.note)}</div>` : ''}`).join('')}
     <div class="rule2"></div>
     ${row(`Items: ${m.items.length}`, `Qty: ${m.totalQty}`)}
+    ${m.reason ? `<div class="rule"></div><div class="b">Reason: ${escapeHtml(m.reason)}</div>` : ''}
     ${m.kitchenNotes ? `<div class="rule"></div><div class="b">Note: ${escapeHtml(m.kitchenNotes)}</div>` : ''}`;
+};
+
+/** Heading of a ticket: "TABLE 5", or "TAKEAWAY" / "DELIVERY" when there is no table */
+const kotPlace = (m) => {
+  if (!m.table) return String(m.orderType || 'ORDER').toUpperCase();
+  return ['TAKEAWAY', 'DELIVERY'].includes(m.table) ? m.table : `TABLE ${m.table}`;
 };
 
 /**

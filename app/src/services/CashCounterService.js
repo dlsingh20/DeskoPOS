@@ -115,12 +115,13 @@ class CashCounterService {
    * which the server's totals don't include yet. Without access to POS payments, posTakings is null.
    */
   async loadShiftWithTakings(shift, { cashierUserId = null } = {}) {
-    const fresh = await this.refreshShift(shift);
+    const [fresh, movements] = await Promise.all([this.refreshShift(shift), shift?.id ? this.listMovements(shift.id) : []]);
     if (!fresh?.opened_at) return fresh;
     try {
       const payments = await this.listPosPaymentsSince(fresh.opened_at);
       return {
         ...fresh,
+        movements,
         // Payments record the user who took them: the signed-in cashier, else who opened the shift
         posTakings: summarizePosPayments(payments, {
           cashierId: cashierUserId ?? fresh.opened_by ?? fresh.cashier,
@@ -129,8 +130,25 @@ class CashCounterService {
         }),
       };
     } catch (error) {
-      return { ...fresh, posTakings: null };
+      return { ...fresh, movements, posTakings: null };
     }
+  }
+
+  /** Cash put in or taken out during a shift, oldest first; [] on servers without it */
+  async listMovements(shiftId) {
+    try {
+      return rowsOf((await ApiClient.get(`${BASE}/cash-register/${shiftId}/movements/`)).data);
+    } catch (error) {
+      return [];
+    }
+  }
+
+  /** Record cash put in or taken out: { type: 'in' | 'out', amount, reason, note, approvalId } */
+  async addMovement(shiftId, { type, amount, reason, note = '', approvalId = null }) {
+    const response = await ApiClient.post(`${BASE}/cash-register/${shiftId}/movements/`, {
+      type, amount, reason, note: note.trim(), approval_id: approvalId,
+    });
+    return response.data;
   }
 
   /** Recent shifts, newest first (open ones are filtered by the caller) */

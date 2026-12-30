@@ -23,7 +23,7 @@ import {
   useColorModeValue,
   useToast,
 } from '@chakra-ui/react';
-import { LogOut, Monitor, Printer, Wallet } from 'lucide-react';
+import { ArrowLeftRight, LogOut, Monitor, Printer, Wallet } from 'lucide-react';
 import { useAccess } from './AccessContext';
 import { usePOS } from './POSContext';
 import cashCounterService from '../services/CashCounterService';
@@ -31,6 +31,8 @@ import { describeApiError } from '../services/UserService';
 import PrintService from '../services/PrintService';
 import OpenCounterForm from '../components/cashCounter/OpenCounterForm';
 import CloseCounterDialog from '../components/cashCounter/CloseCounterDialog';
+import CashMovementDialog from '../components/cashCounter/CashMovementDialog';
+import { IS_DESKOPOS } from '../services/backend';
 import {
   buildShiftReportHtml,
   counterRequirement,
@@ -45,7 +47,7 @@ import { resolveRegionalFormat } from '../utils/regionalFormat';
 /** Without the provider (tests, screens outside the app shell) nothing is gated */
 const OFF = {
   enabled: false, shift: null, counters: [], counterName: '', ensureCounter: () => true, signOut: null,
-  openCounter: () => {}, closeCounter: () => {}, reload: () => {}, money: null,
+  openCounter: () => {}, closeCounter: () => {}, moveCash: () => {}, reload: () => {}, money: null,
 };
 const CashCounterContext = createContext(OFF);
 
@@ -77,6 +79,7 @@ export const CashCounterProvider = ({ children, onLogout }) => {
   const [openAsked, setOpenAsked] = useState(false);
   const [signOutAsked, setSignOutAsked] = useState(false);
   const [closing, setClosing] = useState(null); // { thenSignOut }
+  const [movingCash, setMovingCash] = useState(false);
 
   const reload = useCallback(async () => {
     if (!involved) { setStatus('off'); return; }
@@ -131,6 +134,7 @@ export const CashCounterProvider = ({ children, onLogout }) => {
     signOut,
     openCounter: () => setOpenAsked(true),
     closeCounter: () => hasShift && setClosing({ thenSignOut: false }),
+    moveCash: () => hasShift && setMovingCash(true),
     reload,
     money,
   }), [enabled, hasShift, shift, counters, counterName, canSkip, ensureCounter, signOut, reload, money]);
@@ -216,6 +220,9 @@ export const CashCounterProvider = ({ children, onLogout }) => {
         </ModalContent>
       </Modal>
 
+      <CashMovementDialog isOpen={movingCash && hasShift} onClose={() => setMovingCash(false)} shift={shift} counterName={counterName}
+        formatPrice={formatPrice} timeZone={timeZone} decimals={money.decimals} currencySymbol={money.currencySymbol} />
+
       <CloseCounterDialog
         isOpen={!!closing && hasShift}
         onClose={() => setClosing(null)}
@@ -239,7 +246,7 @@ export const useCashCounter = () => useContext(CashCounterContext);
 
 /** Header chip: the open counter with its actions, or "Open counter" for Administrators who skipped */
 export const CashCounterBadge = () => {
-  const { enabled, shift, counterName, canSkip, openCounter, closeCounter, money } = useCashCounter();
+  const { enabled, shift, counterName, canSkip, openCounter, closeCounter, moveCash, money } = useCashCounter();
   const { access, user } = useAccess();
   const bg = useColorModeValue('teal.50', 'rgba(56,178,172,0.15)');
   const stale = isStaleShift(shift);
@@ -273,6 +280,7 @@ export const CashCounterBadge = () => {
             Shift report so far
           </MenuItem>
         )}
+        {IS_DESKOPOS && <MenuItem icon={<ArrowLeftRight size={14} />} borderRadius="8px" onClick={moveCash}>Cash in or out</MenuItem>}
         <MenuItem icon={<Wallet size={14} />} borderRadius="8px" onClick={closeCounter}>Count cash & close counter</MenuItem>
       </MenuList>
     </Menu>

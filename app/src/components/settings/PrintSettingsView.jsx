@@ -65,6 +65,7 @@ const sampleOrder = (restaurant) => ({
   notes: '[Disc] 10% = 120.00 | Reason: Sample | By: Sample | At: 2026-01-01T00:00:00.000Z',
   service_charge: '108.00',
   tax_amount: '54.00',
+  tax_breakdown: [{ id: null, name: 'Tax', type: 'percentage', rate: '5.000', amount: '54.00', taxable: '1080.00' }],
   total_amount: '1242.00',
   items: [
     { id: 1, menu_item: 1, menu_item_name: 'Grilled Chicken', quantity: 2, unit_price: '280.00', total_price: '560.00', status: 'served' },
@@ -446,7 +447,8 @@ const PrintSettingsView = () => {
                     </HStack>
                     <FormErrorMessage>{errors.components}</FormErrorMessage>
                     <FormHelperText fontSize="xs">
-                      Splits the server's tax amount by share, e.g. CGST 50% + SGST 50%. Rates are not printed because the server stores only the total tax.
+                      For taxes named "GST" or "Tax", e.g. GST 5% prints as CGST 2.5% + SGST 2.5%, each with the amount it was charged on.
+                      Any other tax, such as liquor VAT, prints on its own line with its own name and rate.
                     </FormHelperText>
                   </FormControl>
                 )}

@@ -9,6 +9,7 @@ export const ACTIVE_ORDER_STATUSES = ['pending', 'confirmed', 'preparing', 'read
 
 export const DINE_IN_TYPES = ['dine_in'];
 export const TAKEAWAY_TYPES = ['takeaway', 'pickup'];
+export const DELIVERY_TYPES = ['delivery'];
 
 // Only pending orders have not been sent to the kitchen yet
 export const KITCHEN_PENDING_STATUS = 'pending';
@@ -20,6 +21,15 @@ export const isActiveOrder = (order) =>
 export const isDineInOrder = (order) => DINE_IN_TYPES.includes(order?.type);
 
 export const isTakeawayOrder = (order) => TAKEAWAY_TYPES.includes(order?.type);
+
+export const isDeliveryOrder = (order) => DELIVERY_TYPES.includes(order?.type);
+
+/** "Table 4", "Takeaway" or "Delivery": what an order is called on screen */
+export const getOrderPlace = (order) => {
+  if (order?.table_number) return `Table ${order.table_number}`;
+  if (isDeliveryOrder(order)) return 'Delivery';
+  return isTakeawayOrder(order) ? 'Takeaway' : 'Order';
+};
 
 export const isEditableOrder = (order) => isActiveOrder(order);
 
@@ -117,10 +127,21 @@ export const groupOrdersByTable = (orders, tables) => {
   return grouped;
 };
 
-/**
- * Build KOT print data from an order.
- * Pass `items` to print only a subset (for example, items just added).
- */
+/** Whether the kitchen has this line: it is on a KOT, or (servers without KOTs) its order was sent */
+export const reachedKitchen = (order, item) => (item.kot_number === undefined
+  ? order.status !== KITCHEN_PENDING_STATUS
+  : item.kot_number !== null);
+
+/** Lines still waiting to go to the kitchen */
+export const hasUnsentItems = (order) => isActiveOrder(order)
+  && getBillableItems(order).some((item) => item.quantity > 0 && !reachedKitchen(order, item));
+
+/** Whether the kitchen already had other lines of this order */
+const followsEarlierRound = (order, items) => {
+  const ids = new Set(items.map((item) => item.id));
+  return getBillableItems(order).some((item) => !ids.has(item.id) && reachedKitchen(order, item));
+};
+
 /** The KOT number shared by every printed line, if they are all on one KOT */
 const sharedKotNumber = (items) => {
   const numbers = new Set(items.map((item) => item.kot_number ?? null));
@@ -133,6 +154,10 @@ const sharedTableNumber = (items) => {
   return numbers.size === 1 ? [...numbers][0] : null;
 };
 
+/**
+ * Build KOT print data from an order.
+ * Pass `items` to print only a subset (for example, items just added).
+ */
 export const buildKOTData = (order, items = null, kotNumber = null) => {
   const lines = items || getBillableItems(order);
   const tableLabel = sharedTableNumber(lines) || order.table_number
@@ -147,8 +172,8 @@ export const buildKOTData = (order, items = null, kotNumber = null) => {
     serverId: order.server ?? null,
     orderType: order.type,
     kitchenNotes: order.kitchen_notes || '',
-    // Only some lines: these are items added to an order already in the kitchen
-    isAddition: !!items,
+    // Items added to an order already in the kitchen; a first round is not an addition
+    isAddition: !!items && followsEarlierRound(order, items),
     kotNumber: kotNumber ?? sharedKotNumber(lines),
     items: lines.map((item) => ({
       quantity: item.quantity,
@@ -171,5 +196,51 @@ export const buildKOTTickets = (order, items = null, kotNumber = null) => {
     groups.get(key).push(item);
   });
   if (groups.size <= 1) return [buildKOTData(order, items, kotNumber)];
-  return [...groups.values()].map((group) => ({ ...buildKOTData(order, group), isAddition: !!items }));
+  // The tables' lines go to the kitchen together: one ticket is not an earlier round of the other
+  const isAddition = !!items && followsEarlierRound(order, items);
+  return [...groups.values()].map((group) => ({ ...buildKOTData(order, group), isAddition }));
 };
+
+/**
+ * Tickets telling the kitchen to stop: one per table, only for lines it already has.
+ * @param {Object} order - as it was before the change
+ * @param {Array<{item: Object, quantity: number}>} removed
+ */
+export const buildCancelTickets = (order, removed, reason = '') => {
+  const lines = removed
+    .filter(({ item, quantity }) => quantity > 0 && item.status !== 'cancelled' && reachedKitchen(order, item))
+    .map(({ item, quantity }) => ({ ...item, quantity }));
+  if (!lines.length) return [];
+  return buildKOTTickets(order, lines).map((ticket) => ({ ...ticket, cancelled: true, isAddition: false, reason, kitchenNotes: '' }));
+};
+
+// KOTs sent this close together are one round (one per table of a merged bill)
+const SAME_ROUND_MS = 5000;
+
+/**
+ * Lines for the kitchen screen: the latest round marked as new when the kitchen already had an
+ * earlier one, and dishes taken off after they were sent marked as cancelled.
+ * @returns {{ lines: Array<{item: Object, quantity: number, isNew: boolean, isCancelled: boolean}>, newSince: string|null }}
+ */
+export const getKitchenLines = (order) => {
+  const quantityOf = (item) => parseInt(item.quantity, 10) || 0;
+  const active = getBillableItems(order).filter((item) => quantityOf(item) > 0);
+  const takenOff = (order?.items || []).filter((item) => quantityOf(item) === 0 && Number(item.voided_quantity) > 0 && reachedKitchen(order, item));
+  const sentAt = (item) => (item.kot_sent_at ? new Date(item.kot_sent_at).getTime() : NaN);
+  const times = active.map(sentAt).filter(Number.isFinite);
+  const latest = Math.max(...times);
+  const isNew = (item) => times.length > 0 && latest - Math.min(...times) > SAME_ROUND_MS && latest - sentAt(item) <= SAME_ROUND_MS;
+  const lines = active.map((item) => ({ item, quantity: quantityOf(item), isNew: isNew(item), isCancelled: false }));
+  return {
+    // The new round last, as it was ordered
+    lines: [
+      ...lines.filter((line) => !line.isNew),
+      ...takenOff.map((item) => ({ item, quantity: Number(item.voided_quantity), isNew: false, isCancelled: true })),
+      ...lines.filter((line) => line.isNew),
+    ],
+    newSince: lines.find((line) => line.isNew)?.item.kot_sent_at || null,
+  };
+};
+
+/** When the kitchen got its latest work on this order: the new round, else the order itself */
+export const getKitchenTime = (order) => getKitchenLines(order).newSince || order.created_at || order.order_time;

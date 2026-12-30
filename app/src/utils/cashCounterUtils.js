@@ -149,6 +149,8 @@ export const shiftFigures = (shift) => {
     count: m.count != null ? Number(m.count) : null,
   }));
   const opening = round2(num(shift?.opening_balance));
+  const cashIn = round2(num(totals?.cash_in));
+  const cashTips = round2(num(totals?.cash_tips));
   const paidOut = round2(num(shift?.cash_payments));
   const cashLine = byMethod.find((m) => m.method === 'cash');
   let expected;
@@ -156,7 +158,7 @@ export const shiftFigures = (shift) => {
   else if (hasNumber(shift?.calculated_closing)) expected = round2(num(shift.calculated_closing));
   let received;
   if (cashLine) received = cashLine.total;
-  else if (expected != null) received = round2(expected - opening + paidOut);
+  else if (expected != null) received = round2(expected - opening + paidOut - cashIn - cashTips); // no cash bill yet
   else received = round2(num(shift?.cash_receipts));
   if (expected == null) expected = round2(opening + received - paidOut);
   // POS bills the server's totals don't include yet
@@ -173,13 +175,33 @@ export const shiftFigures = (shift) => {
   const serverGrand = hasNumber(totals?.grand_total) ? round2(num(totals.grand_total)) : null;
   const posGrand = pos ? round2(pos.byMethod.reduce((sum, m) => sum + m.total, 0)) : 0;
   const grandTotal = serverGrand != null || pos ? round2((serverGrand || 0) + posGrand) : null;
-  return { opening, received, paidOut, expected, counted, variance, byMethod, grandTotal, posByMethod: pos ? pos.byMethod : [] };
+  return { opening, received, cashTips, cashIn, paidOut, expected, counted, variance, byMethod, grandTotal, posByMethod: pos ? pos.byMethod : [] };
 };
 
 /** "mobile_payment" → "Mobile payment" */
 export const methodLabel = (method) => {
   const text = String(method || 'other').replace(/_/g, ' ');
   return text.charAt(0).toUpperCase() + text.slice(1);
+};
+
+/** Why cash went into or out of the drawer (outside bills) */
+export const MOVEMENT_REASONS = {
+  out: [
+    { key: 'petty_expense', label: 'Small expense' },
+    { key: 'supplier', label: 'Paid a supplier' },
+    { key: 'tip_payout', label: 'Tips paid to staff' },
+    { key: 'safe_drop', label: 'Moved to the safe or bank' },
+    { key: 'other', label: 'Other' },
+  ],
+  in: [
+    { key: 'float_top_up', label: 'Change added to the drawer' },
+    { key: 'other', label: 'Other' },
+  ],
+};
+
+export const movementReason = (movement) => {
+  const all = [...MOVEMENT_REASONS.out, ...MOVEMENT_REASONS.in];
+  return all.find((r) => r.key === movement?.reason)?.label || methodLabel(movement?.reason);
 };
 
 /** "Over 20.00" / "Short 20.00" / "Balanced" */
@@ -226,11 +248,17 @@ export const buildShiftReportHtml = ({
   const money = [
     row('Opening cash', formatPrice(f.opening)),
     showExpected ? row('Cash received', formatPrice(f.received)) : '',
+    showExpected && f.cashTips ? row('Cash tips', formatPrice(f.cashTips)) : '',
+    showExpected && f.cashIn ? row('Cash put in', formatPrice(f.cashIn)) : '',
     showExpected ? row('Cash paid out', formatPrice(f.paidOut)) : '',
     showExpected ? row('Expected in drawer', formatPrice(f.expected), true) : '',
     f.counted != null ? row('Counted', formatPrice(f.counted), true) : '',
     showExpected && f.variance != null ? row('Difference', describeVariance(f.variance, formatPrice), true) : '',
   ].join('');
+  const movements = (Array.isArray(shift?.movements) ? shift.movements : []).map((mv) => row(
+    `${mv.type === 'in' ? 'In' : 'Out'} · ${movementReason(mv)}${mv.note ? ` (${mv.note})` : ''}${mv.created_by?.name ? ` · ${mv.created_by.name}` : ''}`,
+    `${mv.type === 'in' ? '+' : '-'}${formatPrice(num(mv.amount))}`,
+  )).join('');
   const title = kind === 'Z' ? 'SHIFT CLOSE (Z REPORT)' : 'SHIFT REPORT (X)';
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>
 @page { size: 80mm auto; margin: 4mm; }
@@ -243,7 +271,9 @@ hr { border: 0; border-top: 1px dashed #000; margin: 6px 0; }
 </style></head><body>
 ${hotelName ? `<p>${escapeHtml(hotelName)}</p>` : ''}<h1>${title}</h1><hr>
 <table>${rows}</table><hr>${takings}<table>${money}</table>
-${shift?.notes ? `<hr><div>Notes: ${escapeHtml(shift.notes)}</div>` : ''}
+${movements ? `<hr><div>Cash in and out</div><table>${movements}</table>` : ''}
+${shift?.notes ? `<hr><div>Opening note: ${escapeHtml(shift.notes)}</div>` : ''}
+${shift?.close_notes ? `<hr><div>Closing note: ${escapeHtml(shift.close_notes)}</div>` : ''}
 <hr><table>${row('Closed by', shift?.closed_by_name || (kind === 'Z' ? '—' : 'Still open'))}${printedBy ? row('Printed by', printedBy) : ''}</table>
 <p style="margin-top:14px">Cashier signature ____________</p>
 </body></html>`;

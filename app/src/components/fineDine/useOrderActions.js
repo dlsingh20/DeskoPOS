@@ -2,9 +2,12 @@ import { useCallback, useState } from 'react';
 import { useToast } from '@chakra-ui/react';
 import orderService from '../../services/OrderService';
 import PrintService from '../../services/PrintService';
+import { IS_DESKOPOS } from '../../services/backend';
 import {
+  buildCancelTickets,
   buildKOTTickets,
   getShortOrderNumber,
+  hasUnsentItems,
   KITCHEN_PENDING_STATUS,
   KITCHEN_SENT_STATUS,
 } from '../../utils/fineDineUtils';
@@ -39,20 +42,28 @@ const useOrderActions = ({ onOrderChanged } = {}) => {
   /**
    * Print a KOT for the order. Pass `items` to print only those lines, and `kotNumber` when
    * they are on a numbered KOT. A merged bill prints one KOT per table, each with its table name.
+   * Items not sent yet go to the kitchen first, so the ticket carries its KOT number.
    */
   const printKOT = useCallback(async (order, items = null, kotNumber = null) => {
     const key = `print-${order.id}`;
     if (inFlight.has(key)) return false;
 
-    const tickets = buildKOTTickets(order, items, kotNumber);
-    if (tickets.every((kotData) => kotData.items.length === 0)) {
-      toast({ title: 'Nothing to print', description: 'This order has no items yet.', status: 'warning', duration: 3000 });
-      return false;
-    }
-
     inFlight.add(key);
     setOrderBusy(order.id, 'print');
     try {
+      let tickets;
+      if (IS_DESKOPOS && !items && hasUnsentItems(order)) {
+        const kot = await orderService.sendKot(order.id);
+        const fresh = await orderService.getOrder(order.id);
+        onOrderChanged?.(fresh);
+        tickets = buildKOTTickets(fresh, kot?.items?.length ? kot.items : null);
+      } else {
+        tickets = buildKOTTickets(order, items, kotNumber);
+      }
+      if (tickets.every((kotData) => kotData.items.length === 0)) {
+        toast({ title: 'Nothing to print', description: 'This order has no items yet.', status: 'warning', duration: 3000 });
+        return false;
+      }
       for (const kotData of tickets) {
         await PrintService.printKOT(kotData);
       }
@@ -71,6 +82,16 @@ const useOrderActions = ({ onOrderChanged } = {}) => {
       setOrderBusy(order.id, null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toast, onOrderChanged]);
+
+  /** Tell the kitchen to stop: prints a CANCELLED ticket for lines it already has */
+  const printCancelTicket = useCallback(async (order, removed, reason) => {
+    const tickets = buildCancelTickets(order, removed, reason);
+    try {
+      for (const ticket of tickets) await PrintService.printKOT(ticket);
+    } catch (error) {
+      toast({ title: 'Cancel ticket not printed', description: `${describePrintError(error)} Tell the kitchen.`, status: 'error', duration: 8000, isClosable: true });
+    }
   }, [toast]);
 
   /**
@@ -139,7 +160,7 @@ const useOrderActions = ({ onOrderChanged } = {}) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [toast]);
 
-  return { busy, printKOT, printBill, sendToKitchen };
+  return { busy, printKOT, printBill, printCancelTicket, sendToKitchen };
 };
 
 export default useOrderActions;

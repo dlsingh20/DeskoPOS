@@ -19,7 +19,7 @@ import {
   zonedToDate,
 } from './historyUtils';
 import { getDiscountInfo, personName } from './discountUtils';
-import { buildTaxLines } from './taxProfiles';
+import { buildOrderTaxLines, taxName } from './orderTaxes';
 
 /* ------------------------------------------------------------------ */
 /* Date ranges                                                         */
@@ -184,6 +184,9 @@ const salesFigures = (bills) => {
     gross: sum(sales, (b) => b.subtotal),
     discount: sum(sales, (b) => b.discount),
     charges: sum(sales, (b) => b.charges),
+    serviceCharge: sum(sales, (b) => b.serviceCharge),
+    packingCharge: sum(sales, (b) => b.packingCharge),
+    deliveryCharge: sum(sales, (b) => b.deliveryCharge),
     tax: sum(sales, (b) => b.tax),
     total: sum(sales, (b) => b.total),
     cash: sum(sales, (b) => b.collections.cash),
@@ -225,7 +228,9 @@ const salesSummary = (bills) => {
     { section: 'Sales', metric: 'Gross sales (item value)', value: s.gross },
     { section: 'Sales', metric: 'Discounts', value: -s.discount },
     { section: 'Sales', metric: 'Net sales', value: round2(s.gross - s.discount) },
-    { section: 'Sales', metric: 'Service charge', value: s.charges },
+    { section: 'Sales', metric: 'Service charge', value: s.serviceCharge },
+    ...(s.packingCharge ? [{ section: 'Sales', metric: 'Packing charge', value: s.packingCharge }] : []),
+    ...(s.deliveryCharge ? [{ section: 'Sales', metric: 'Delivery charge', value: s.deliveryCharge }] : []),
     { section: 'Sales', metric: 'Tax', value: s.tax },
     { section: 'Sales', metric: 'Total (bill value)', value: s.total, bold: true },
     { section: 'Sales', metric: 'Average bill', value: s.count ? round2(s.total / s.count) : 0 },
@@ -430,76 +435,122 @@ const discounts = (bills) => {
   };
 };
 
+const names = (...people) => people.map(personName).filter(Boolean).join(', ');
+
 const cancellations = (bills) => {
   const rows = [];
   bills.forEach((b) => {
-    if (b.billStatus === 'cancelled' || b.billStatus === 'refunded') {
-      rows.push({ id: b.id, billNo: b.billNo, orderTime: b.orderTime, kind: b.billStatus === 'cancelled' ? 'Bill cancelled' : 'Bill refunded', detail: '', qty: null, value: b.total, by: '', note: b.order.notes ? String(b.order.notes).split('\n')[0].slice(0, 80) : '' });
-    }
-    if (b.billable && b.refunded > 0) {
-      const refunds = Array.isArray(b.order.refunds) ? b.order.refunds : [];
-      rows.push({
-        id: b.id, billNo: b.billNo, orderTime: b.orderTime, kind: 'Part refund', detail: refunds.map((r) => r.credit_note_number).join(', '), qty: null, value: b.refunded,
-        by: refunds.map((r) => r.refunded_by?.name).filter(Boolean).join(', '), note: refunds.map((r) => r.note).filter(Boolean).join('; ').slice(0, 80),
+    const row = (kind, values) => rows.push({ id: b.id, billNo: b.billNo, orderTime: b.orderTime, kind, detail: '', qty: null, value: null, by: '', approvedBy: '', note: '', ...values });
+    const refunds = Array.isArray(b.order.refunds) ? b.order.refunds : [];
+    const cancelled = b.billStatus === 'cancelled';
+    if (cancelled || b.billStatus === 'refunded') {
+      const firstNote = b.order.notes ? String(b.order.notes).split('\n')[0].slice(0, 80) : '';
+      row(cancelled ? 'Bill cancelled' : 'Bill refunded', cancelled ? {
+        orderTime: b.order.cancelled_at || b.orderTime, value: b.total, by: names(b.order.cancelled_by),
+        approvedBy: names(b.order.cancel_approved_by), note: b.order.cancel_reason || firstNote,
+      } : {
+        detail: refunds.map((r) => r.credit_note_number).join(', '), value: b.total, by: names(...refunds.map((r) => r.refunded_by)),
+        approvedBy: names(...refunds.map((r) => r.approved_by)), note: refunds.map((r) => r.note).filter(Boolean).join('; ').slice(0, 80) || firstNote,
       });
     }
-    if (b.billable || b.billStatus === 'cancelled') {
-      (b.items || []).filter((i) => i.status === 'cancelled').forEach((i) => rows.push({
-        id: b.id, billNo: b.billNo, orderTime: b.orderTime, kind: 'Item cancelled', detail: i.menu_item_name, qty: itemQty(i), value: getItemLineAmount(i), by: '', note: i.special_instructions || '',
-      }));
-      // Voids recorded by the server (items reduced or removed after reaching the kitchen)
-      (b.items || []).filter((i) => Number(i.voided_quantity) > 0).forEach((i) => rows.push({
-        id: b.id, billNo: b.billNo, orderTime: b.orderTime, kind: 'Item voided', detail: i.menu_item_name, qty: Number(i.voided_quantity),
-        value: round2(money(i.unit_price ?? i.menu_item_price) * Number(i.voided_quantity)), by: '', note: '',
-      }));
+    if (b.billable && b.refunded > 0) {
+      row('Part refund', {
+        detail: refunds.map((r) => r.credit_note_number).join(', '), value: b.refunded, by: names(...refunds.map((r) => r.refunded_by)),
+        approvedBy: names(...refunds.map((r) => r.approved_by)), note: refunds.map((r) => r.note).filter(Boolean).join('; ').slice(0, 80),
+      });
     }
-    if (b.billStatus === 'cancelled' && b.order.cancel_reason) {
-      const row = rows.find((r) => r.id === b.id && r.kind === 'Bill cancelled');
-      if (row) {
-        row.note = b.order.cancel_reason;
-        row.by = [personName(b.order.cancelled_by), personName(b.order.cancel_approved_by)].filter(Boolean).join(' / ');
-      }
+    if (b.billable || cancelled) {
+      // A line voided down to nothing is listed by its voids below
+      (b.items || []).filter((i) => i.status === 'cancelled' && !(itemQty(i) === 0 && Number(i.voided_quantity) > 0)).forEach((i) => row('Item cancelled', {
+        detail: i.menu_item_name, qty: itemQty(i), value: getItemLineAmount(i), note: i.special_instructions || '',
+        // A dish on a cancelled bill: same people and reason, and already counted in the bill's own row
+        ...(cancelled ? {
+          excluded: true, orderTime: b.order.cancelled_at || b.orderTime, by: names(b.order.cancelled_by),
+          approvedBy: names(b.order.cancel_approved_by), note: b.order.cancel_reason || i.special_instructions || '',
+        } : {}),
+      }));
+      // Dishes taken off after they reached the kitchen: who did it, who approved it and why
+      (b.items || []).filter((i) => Number(i.voided_quantity) > 0).forEach((i) => {
+        const voids = Array.isArray(i.voids) && i.voids.length ? i.voids : [{
+          quantity: Number(i.voided_quantity), amount: money(i.unit_price ?? i.menu_item_price) * Number(i.voided_quantity),
+        }];
+        voids.forEach((v) => row('Item voided', {
+          orderTime: v.voided_at || b.orderTime, detail: i.menu_item_name, qty: Number(v.quantity), value: round2(money(v.amount)),
+          by: names(v.voided_by), approvedBy: names(v.approved_by), note: v.reason || '',
+        }));
+      });
     }
-    billVoids(b).forEach((v) => rows.push({
-      id: b.id, billNo: b.billNo, orderTime: v.at || b.orderTime, kind: 'Void approved', detail: v.description, qty: null, value: null, by: v.approvedBy, note: '',
-    }));
+    billVoids(b).forEach((v) => row('Void approved', { orderTime: v.at || b.orderTime, detail: v.description, approvedBy: v.approvedBy }));
   });
   rows.sort((a, b) => new Date(a.orderTime) - new Date(b.orderTime));
   return {
     columns: [col('billNo', 'Bill No'), col('orderTime', 'Time', 'datetime'), col('kind', 'Type'), col('detail', 'Item / action'), col('qty', 'Qty', 'number'),
-      col('value', 'Value', 'money'), col('by', 'Approved by'), col('note', 'Notes')],
+      col('value', 'Value', 'money'), col('by', 'Done by'), col('approvedBy', 'Approved by'), col('note', 'Reason')],
     rows,
     totals: true,
+    notes: [
+      'Approved by is empty when the person was allowed to do it without asking a manager.',
+      'A dish taken off a bill that is still open is listed once the bill is closed.',
+    ],
   };
 };
 
 const taxReport = (bills, ctx) => {
   const days = new Map();
+  const labels = [];
   bills.filter((b) => b.billable).forEach((b) => {
     // Business date: the day the bill closed (settled), not when it was ordered
     const day = dateInZone(b.closedAt || b.orderTime, ctx.timeZone);
-    if (!days.has(day)) days.set(day, []);
-    days.get(day).push(b);
+    if (!days.has(day)) days.set(day, { date: day, bills: 0, taxable: 0, tax: 0, total: 0 });
+    const row = days.get(day);
+    row.bills += 1;
+    row.taxable = round2(row.taxable + b.total - b.tax - b.roundOff);
+    row.tax = round2(row.tax + b.tax);
+    row.total = round2(row.total + b.total);
+    // The same tax lines as on the printed bill, added up
+    buildOrderTaxLines(b.order, ctx.taxSettings).forEach((line) => {
+      const label = taxName(line);
+      if (!labels.includes(label)) labels.push(label);
+      row[`tax_${label}`] = round2((row[`tax_${label}`] || 0) + line.amount);
+    });
   });
-  const componentLabels = buildTaxLines(100, ctx.taxSettings).map((t) => t.label);
-  const rows = Array.from(days.entries()).sort(([a], [b]) => a.localeCompare(b)).map(([day, list]) => {
-    const tax = sum(list, (b) => b.tax);
-    const total = sum(list, (b) => b.total);
-    const row = { date: day, bills: list.length, taxable: round2(total - tax), tax, total };
-    // Split each bill's tax the same way the printed bill does, then add up
-    componentLabels.forEach((label) => { row[`tax_${label}`] = 0; });
-    list.forEach((b) => buildTaxLines(b.tax, ctx.taxSettings).forEach((t) => { row[`tax_${t.label}`] = round2((row[`tax_${t.label}`] || 0) + t.amount); }));
-    return row;
-  });
+  const rows = Array.from(days.values()).sort((a, b) => a.date.localeCompare(b.date));
+  rows.forEach((row) => labels.forEach((label) => { row[`tax_${label}`] = row[`tax_${label}`] || 0; }));
   return {
     columns: [
-      col('date', 'Date', 'date'), col('bills', 'Bills', 'number'), col('taxable', 'Taxable value', 'money'),
-      ...(componentLabels.length > 1 ? componentLabels.map((l) => col(`tax_${l}`, l, 'money')) : []),
-      col('tax', componentLabels.length === 1 ? componentLabels[0] : 'Total tax', 'money'), col('total', 'Bill total', 'money'),
+      col('date', 'Date', 'date'), col('bills', 'Bills', 'number'), col('taxable', 'Value before tax', 'money'),
+      ...(labels.length > 1 ? labels.map((l) => col(`tax_${l}`, l, 'money')) : []),
+      col('tax', labels.length === 1 ? labels[0] : 'Total tax', 'money'), col('total', 'Bill total', 'money'),
     ],
     rows,
     totals: true,
-    notes: ['Taxable value = bill total - tax. Tax components follow the print settings (Settings > Bill & KOT formats); the server stores only the total tax per bill.'],
+    notes: [
+      'Value before tax includes untaxed items and an untaxed service charge. See "Tax by rate" for what each tax was charged on.',
+      'Refunds are not taken off here. Credit notes are listed in "Cancellations & voids".',
+    ],
+  };
+};
+
+const taxByRate = (bills, ctx) => {
+  const map = new Map();
+  bills.filter((b) => b.billable).forEach((b) => buildOrderTaxLines(b.order, ctx.taxSettings).forEach((line) => {
+    const key = `${line.label}|${line.rate ?? ''}`;
+    const row = map.get(key) || { tax: line.label, rate: line.rate ?? null, bills: 0, taxable: null, amount: 0 };
+    row.bills += 1;
+    if (line.taxable != null) row.taxable = round2((row.taxable || 0) + line.taxable);
+    row.amount = round2(row.amount + line.amount);
+    map.set(key, row);
+  }));
+  const rows = Array.from(map.values()).sort((a, b) => a.tax.localeCompare(b.tax) || (a.rate ?? 0) - (b.rate ?? 0));
+  return {
+    columns: [col('tax', 'Tax'), col('rate', 'Rate', 'percent', { noTotal: true }), col('bills', 'Bills', 'number', { noTotal: true }),
+      col('taxable', 'Taxable value', 'money', { noTotal: true }), col('amount', 'Tax', 'money')],
+    rows,
+    totals: true,
+    notes: [
+      'CGST and SGST are both charged on the same value, so the taxable values are not added up.',
+      'Refunds are not taken off here. Credit notes are listed in "Cancellations & voids".',
+    ],
   };
 };
 
@@ -597,8 +648,9 @@ export const REPORTS = [
   { key: 'staff', group: 'Staff & tables', label: 'Server / waiter performance', description: 'Bills, sales and tips per server.', compute: staffReport, filters: ['billType', 'table'], status: 'sales' },
   { key: 'tables', group: 'Staff & tables', label: 'Table-wise sales', description: 'Bills, sales and average time per table.', compute: tableReport, filters: ['billType', 'server'], status: 'sales' },
   { key: 'discounts', group: 'Exceptions', label: 'Discounts', description: 'Discounted bills with reason, giver and approver.', compute: discounts, filters: ['billType', 'table', 'server', 'search'], status: 'sales' },
-  { key: 'cancellations', group: 'Exceptions', label: 'Cancellations & voids', description: 'Cancelled and refunded bills, cancelled items and approved voids.', compute: cancellations, filters: ['billType', 'table', 'server', 'search'], status: 'all' },
-  { key: 'tax', group: 'Tax', label: 'Tax summary', description: 'Day-wise taxable value and tax.', compute: taxReport, filters: ['billType'], status: 'sales' },
+  { key: 'cancellations', group: 'Exceptions', label: 'Cancellations & voids', description: 'Cancelled and refunded bills, and every dish taken off: who, who approved it, when and why.', compute: cancellations, filters: ['billType', 'table', 'server', 'search'], status: 'all' },
+  { key: 'tax', group: 'Tax', label: 'Tax summary', description: 'Each tax per day: CGST, SGST, liquor VAT and others on their own.', compute: taxReport, filters: ['billType'], status: 'sales' },
+  { key: 'taxrate', group: 'Tax', label: 'Tax by rate', description: 'Taxable value and tax for every tax and rate.', compute: taxByRate, filters: ['billType'], status: 'sales' },
 ];
 
 /** Status used for a report: its default, or the chosen one when the report shows the status filter */

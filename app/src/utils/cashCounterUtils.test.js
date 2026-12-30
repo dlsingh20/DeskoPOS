@@ -64,7 +64,7 @@ describe('counters and shifts', () => {
 describe('cash figures', () => {
   test('expected = opening + received − paid out when the server has not worked it out', () => {
     const f = shiftFigures({ opening_balance: '2000.00', cash_receipts: '13500.00', cash_payments: '500.00', physical_count: '14980.00' });
-    expect(f).toEqual({ opening: 2000, received: 13500, paidOut: 500, expected: 15000, counted: 14980, variance: -20, byMethod: [], grandTotal: null, posByMethod: [] });
+    expect(f).toEqual({ opening: 2000, received: 13500, cashTips: 0, cashIn: 0, paidOut: 500, expected: 15000, counted: 14980, variance: -20, byMethod: [], grandTotal: null, posByMethod: [] });
   });
 
   test('live totals from the server: expected cash, cash line and the split by method', () => {

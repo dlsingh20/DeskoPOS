@@ -35,6 +35,8 @@ import {
   money,
 } from '../../utils/historyUtils';
 import { getDiscountInfo, personName } from '../../utils/discountUtils';
+import { buildOrderTaxLines, taxLabel } from '../../utils/orderTaxes';
+import printSettingsService from '../../services/PrintSettingsService';
 
 const TONES = {
   green: { scheme: 'green', icon: CheckCircle2 },
@@ -102,6 +104,7 @@ const BillDetails = ({ bill, loading, error, formatPrice, timeZone, staffName, i
   const canRefund = IS_DESKOPOS && bill.billStatus === 'completed' && (can('bill.refund') || can('bill.settle'))
     && refundablePayments(bill.payments).length > 0;
   const refunds = Array.isArray(order.refunds) ? order.refunds : [];
+  const taxLines = buildOrderTaxLines(order, printSettingsService.get(order.restaurant).tax);
 
   return (
     <Box bg={panelBg} px={{ base: 3, md: 5 }} py={4} borderBottom="2px solid" borderColor={lineColor}>
@@ -170,6 +173,7 @@ const BillDetails = ({ bill, loading, error, formatPrice, timeZone, staffName, i
             <Field label="Customer:">{[bill.customerName, bill.customerPhone].filter(Boolean).join(' · ')}</Field>
           )}
           {order.room_number && <Field label="Room:">{order.room_number}</Field>}
+          {order.delivery_address && <Field label="Deliver to:"><Text whiteSpace="pre-line">{order.delivery_address}</Text></Field>}
           {bill.serverId != null && bill.settledById != null && String(bill.serverId) !== String(bill.settledById) && (
             <Field label="Server:">{staffName(bill.serverId)}</Field>
           )}
@@ -264,7 +268,13 @@ const BillDetails = ({ bill, loading, error, formatPrice, timeZone, staffName, i
                           </Text>
                           {item.special_instructions && <Text fontSize="xs" color={mutedColor}>{item.special_instructions}</Text>}
                           {cancelled && <Text fontSize="xs" color="red.500">Cancelled, not billed</Text>}
-                          {item.voided_quantity > 0 && <Text fontSize="xs" color="orange.500">{item.voided_quantity} voided after sending to the kitchen</Text>}
+                          {item.voided_quantity > 0 && !item.voids?.length && <Text fontSize="xs" color="orange.500">{item.voided_quantity} voided after sending to the kitchen</Text>}
+                          {(item.voids || []).map((v) => (
+                            <Text key={v.id} fontSize="xs" color="orange.500">
+                              {[`${v.quantity} taken off`, v.reason, personName(v.voided_by) && `by ${personName(v.voided_by)}`,
+                                personName(v.approved_by) && `approved by ${personName(v.approved_by)}`, formatDateTime(v.voided_at, timeZone)].filter(Boolean).join(' · ')}
+                            </Text>
+                          ))}
                         </Td>
                         <Td px={2} fontSize="sm">{item.category_name || itemCategory(item.menu_item) || '—'}</Td>
                         <Td px={2} fontSize="sm">—</Td>
@@ -291,8 +301,12 @@ const BillDetails = ({ bill, loading, error, formatPrice, timeZone, staffName, i
               {[
                 ['Subtotal', bill.subtotal],
                 bill.discount > 0 && ['Discount', -bill.discount],
-                bill.charges > 0 && ['Service charge', bill.charges],
-                ['Tax', bill.tax],
+                bill.packingCharge > 0 && ['Packing charge', bill.packingCharge],
+                bill.deliveryCharge > 0 && ['Delivery charge', bill.deliveryCharge],
+                bill.serviceCharge > 0 && ['Service charge', bill.serviceCharge],
+                order.service_charge_removed && [`Service charge removed${personName(order.service_charge_removed_by) ? ` by ${personName(order.service_charge_removed_by)}` : ''}`, 0],
+                ...(taxLines.length ? taxLines.map((t) => [taxLabel(t, formatPrice), t.amount]) : [['Tax', bill.tax]]),
+                Math.abs(bill.roundOff) >= 0.005 && ['Round off', bill.roundOff],
               ].filter(Boolean).map(([label, value]) => (
                 <Flex key={label} justify="space-between" py={0.5} color={mutedColor}>
                   <Text>{label}</Text><Text>{formatPrice(value)}</Text>

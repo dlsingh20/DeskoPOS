@@ -202,6 +202,8 @@ const CloseCounterDialog = ({
                 )}
                 <Line label="Opening cash" value={formatPrice(figures.opening)} />
                 <Line label="Cash received" value={formatPrice(figures.received)} />
+                {figures.cashTips > 0 && <Line label="Cash tips" value={formatPrice(figures.cashTips)} />}
+                {figures.cashIn > 0 && <Line label="Cash put in" value={formatPrice(figures.cashIn)} />}
                 <Line label="Cash paid out" value={formatPrice(figures.paidOut)} />
                 <Line label="Expected in drawer" value={formatPrice(figures.expected)} bold />
               </VStack>
